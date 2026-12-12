@@ -9,6 +9,7 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite --host 0.0.0.0",
     "build": "tsc -p tsconfig.server.json && tsc -p tsconfig.json && vite build",
+    "test": "npm run build && node --test",
     "start": "NODE_ENV=production node build/server/index.js",
     "preview": "vite preview --host 0.0.0.0"
   },

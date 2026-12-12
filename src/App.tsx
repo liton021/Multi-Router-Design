@@ -9,13 +9,14 @@ import {
 
 type Provider = {
   id: string; name: string; baseUrl: string; modelAlias: string; enabled: boolean;
+  health?: { state: 'unknown' | 'healthy' | 'failing'; lastAttemptAt: string | null; lastError?: string };
   keyCount: number; keyHints: string[]; preferredKeyIndex: number | null; selectedModels: string[]; chatModels: string[]; imageModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
 };
 type Activity = {
   id: string; requestId: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
 };
 type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
-type Status = { ok: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
+type Status = { ok: boolean; ready?: boolean; authRequired?: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
 type RequestReport = { id: string; at: string; model: string; task?: 'chat' | 'image_generation'; imageCount?: number; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
 type ReportPeriod = 'day' | 'week' | 'month' | 'lifetime';
@@ -43,8 +44,17 @@ const MODEL_ROW_HEIGHT_DESKTOP = 62;
 const MODEL_ROW_HEIGHT_MOBILE = 100;
 type ModelFilter = 'all' | 'selected' | 'unselected';
 
+const GATEWAY_TOKEN_STORAGE = 'multi-router-session-token';
+function localGatewayToken() { try { return window.sessionStorage.getItem(GATEWAY_TOKEN_STORAGE) || ''; } catch { return ''; } }
+function gatewayFetch(url: string, options?: RequestInit) {
+  const headers = new Headers(options?.headers);
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const token = localGatewayToken();
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+  return fetch(url, { ...options, headers });
+}
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...options?.headers } });
+  const response = await gatewayFetch(url, options);
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw new Error(data.error?.message || data.error || `Request failed (${response.status})`);
@@ -124,6 +134,15 @@ export default function App() {
   }, []);
   useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 15000); return () => window.clearInterval(timer); }, [refresh]);
   useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(''), 3200); return () => window.clearTimeout(timer); }, [toast]);
+  function unlockGateway() {
+    const token = window.prompt('Enter the local gateway token configured in MULTI_ROUTER_TOKEN.');
+    if (token === null) return;
+    try {
+      if (token.trim()) window.sessionStorage.setItem(GATEWAY_TOKEN_STORAGE, token.trim());
+      else window.sessionStorage.removeItem(GATEWAY_TOKEN_STORAGE);
+    } catch { setError('Could not store the gateway token in this browser session.'); return; }
+    void refresh();
+  }
 
   const gatewayUrl = `${window.location.origin}/v1`;
   const modelMatch = pathname.match(/^\/models\/([^/]+)\/?$/);
@@ -223,9 +242,9 @@ export default function App() {
     </aside>
     {mobileNav && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? 'Local API offline' : 'Local API ready'}</div><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
+      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? error.includes('Gateway token required') ? 'Gateway locked' : 'Gateway offline' : !status ? 'Connecting…' : status.ready ? 'Gateway online' : 'No routes configured'}</div><button className="icon-button" aria-label="Set or clear gateway token" title="Gateway access token" onClick={unlockGateway}><KeyRound size={16} /></button><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
       <div className="content-wrap">
-        {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error} Check that the API server is running.</span><button onClick={() => void refresh()}>Retry</button></div>}
+        {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error}{error.includes('Gateway token required') ? ' Enter the local token to unlock the dashboard.' : ' Check that the API server is running.'}</span><button onClick={error.includes('Gateway token required') ? unlockGateway : () => void refresh()}>{error.includes('Gateway token required') ? 'Unlock' : 'Retry'}</button></div>}
         {page === 'Overview' && <Overview providers={providers} activity={activity} status={status} gatewayUrl={gatewayUrl} navigate={navigate} onAdd={openAdd} onCopy={copy} loading={loading} />}
         {page === 'Providers' && <ProvidersPage providers={filteredProviders} allProviders={providers} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/models/${provider.id}`)} onToggle={toggleProvider} onRemove={removeProvider} onMove={moveProvider} loading={loading} />}
         {page === 'API keys' && <ApiKeysPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/api-keys/${provider.id}`)} loading={loading} />}
@@ -233,7 +252,7 @@ export default function App() {
         {page === 'Models' && <ModelsPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/models/${provider.id}`)} onAdd={openAdd} loading={loading} />}
         {page === 'Model detail' && detailProvider && <ProviderModels key={detailProvider.id} provider={detailProvider} allProviders={providers} onBack={() => navigate('/models')} onEdit={() => openEdit(detailProvider)} onManageKeys={() => navigate(`/api-keys/${detailProvider.id}`)} onUpdate={updateProviderState} onToast={setToast} />}
         {(page === 'Model detail' || page === 'API key detail') && !detailProvider && !loading && <div className="not-found panel"><div className="empty-icon"><Route size={19} /></div><h2>Provider not found</h2><p>This provider may have been removed or the link is incorrect.</p><button className="button button-secondary" onClick={() => navigate(page === 'API key detail' ? '/api-keys' : '/models')}>Back to {page === 'API key detail' ? 'API keys' : 'models'}</button></div>}
-        {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
+        {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} authRequired={status?.authRequired ?? false} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
         {page === 'Chat' && <ChatPage />}
         {page === 'Images' && <ImagesPage navigate={navigate} />}
@@ -257,9 +276,9 @@ function Overview({ providers, activity, status, gatewayUrl, navigate, onAdd, on
   const successRate = completedRequests.length ? Math.round((completedRequests.filter((request) => request.result === 'success').length / completedRequests.length) * 100) : null;
   return <>
     <PageHeading eyebrow="YOUR AI CONTROL PLANE" title="Good things, routed." subtitle="One endpoint. All your AI providers. Zero key juggling." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Connect provider</button>} />
-    <div className="welcome-banner"><div className="banner-orb orb-one" /><div className="banner-orb orb-two" /><div className="banner-content"><div className="banner-icon"><Sparkles size={18} /></div><div><div className="banner-kicker">YOUR GATEWAY IS READY</div><h2>All your models. One simple connection.</h2><p>Add a provider, load its model catalog, and choose exactly what to expose.</p></div></div><button className="banner-link" onClick={() => navigate(providers.length ? '/models' : '/provider')}>{providers.length ? 'Browse models' : 'Get started'}<ArrowRight size={16} /></button></div>
+    <div className="welcome-banner"><div className="banner-orb orb-one" /><div className="banner-orb orb-two" /><div className="banner-content"><div className="banner-icon"><Sparkles size={18} /></div><div><div className="banner-kicker">{status?.ready ? 'GATEWAY READY' : 'GATEWAY SETUP'}</div><h2>All your models. One simple connection.</h2><p>{status?.ready ? 'Your local gateway has at least one configured route. Add providers and choose which models to expose.' : 'The dashboard is online, but no active model routes are configured yet. Add a provider, load its model catalog, and choose what to expose.'}</p></div></div><button className="banner-link" onClick={() => navigate(providers.length ? '/models' : '/provider')}>{providers.length ? 'Browse models' : 'Get started'}<ArrowRight size={16} /></button></div>
     <div className="stat-grid">
-      <StatCard icon={Route} label="Ready providers" value={String(status?.activeCount ?? ready.length).padStart(2, '0')} note="Enabled, keyed, and model-routed" tone="violet" />
+      <StatCard icon={Route} label="Ready providers" value={String(status?.activeCount ?? ready.length).padStart(2, '0')} note="Configured routes (upstream health shown per provider)" tone="violet" />
       <StatCard icon={KeyRound} label="API keys" value={String(status?.keyCount ?? providers.reduce((total, item) => total + item.keyCount, 0)).padStart(2, '0')} note="Stored locally on device" tone="amber" />
       <StatCard icon={Command} label="Selected models" value={String(status?.modelCount ?? new Set(ready.filter((item) => item.keyCount > 0).flatMap((item) => item.selectedModels)).size).padStart(2, '0')} note="Only selected models are exposed" tone="blue" />
       <StatCard icon={Gauge} label="Request success" value={successRate === null ? '—' : `${successRate}%`} note={completedRequests.length ? `Last ${completedRequests.length} gateway requests` : 'Waiting for first request'} tone="green" />
@@ -277,7 +296,7 @@ function EmptyProviders({ onAdd }: { onAdd: () => void }) {
   return <div className="empty-state"><div className="empty-illustration"><div className="empty-circle"><Route size={26} /></div><div className="empty-spark spark-a">✦</div><div className="empty-spark spark-b">✳</div></div><h3>Nothing connected. Yet.</h3><p>Add a provider with its name and base URL. Then manage credentials in API keys and model access in Models.</p><button className="button button-secondary" onClick={onAdd}><Plus size={16} /> Connect your first provider</button><div className="security-note"><LockKeyhole size={13} /> Your API keys stay local on this device</div></div>;
 }
 function ProviderCard({ provider, onOpen }: { provider: Provider; onOpen: () => void }) {
-  return <button className={`provider-card provider-card-button ${!provider.enabled ? 'provider-disabled' : ''}`} onClick={onOpen}><div className="provider-top"><div className="provider-logo">{initials(provider.name)}</div><div className="provider-title"><strong>{provider.name}</strong><span>{shortUrl(provider.baseUrl)}</span></div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><div className="provider-model"><span>SELECTED MODELS</span><strong>{provider.selectedModels.length ? `${provider.selectedModels.length} model${provider.selectedModels.length === 1 ? '' : 's'} enabled` : 'No models selected yet'}</strong></div><div className="provider-divider" /><div className="provider-footer"><span className="key-count"><Route size={14} />{provider.enabled && provider.keyCount && provider.selectedModels.length ? 'Ready route' : provider.enabled ? 'Setup incomplete' : 'Paused'}</span><span className="provider-open-link">Browse models <ArrowRight size={13} /></span></div></button>;
+  return <button className={`provider-card provider-card-button ${!provider.enabled ? 'provider-disabled' : ''}`} onClick={onOpen}><div className="provider-top"><div className="provider-logo">{initials(provider.name)}</div><div className="provider-title"><strong>{provider.name}</strong><span>{shortUrl(provider.baseUrl)}</span></div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><div className="provider-model"><span>SELECTED MODELS</span><strong>{provider.selectedModels.length ? `${provider.selectedModels.length} model${provider.selectedModels.length === 1 ? '' : 's'} enabled` : 'No models selected yet'}</strong></div><div className="provider-divider" /><div className="provider-footer"><span className="key-count"><Route size={14} />{provider.enabled && provider.keyCount && provider.selectedModels.length ? 'Configured route' : provider.enabled ? 'Setup incomplete' : 'Paused'}</span><span className={`provider-health provider-health-${provider.health?.state ?? 'unknown'}`} title={provider.health?.lastError ?? 'Health is updated by tests and gateway requests'}><i />{provider.health?.state ?? 'Health unknown'}</span><span className="provider-open-link">Browse models <ArrowRight size={13} /></span></div></button>;
 }
 function ProvidersPage({ providers, allProviders, query, setQuery, onAdd, onOpen, onToggle, onRemove, onMove, loading }: {
   providers: Provider[]; allProviders: Provider[]; query: string; setQuery: (value: string) => void; onAdd: () => void; onOpen: (provider: Provider) => void;
@@ -385,7 +404,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   const matchingModels = models.filter((model) => model.toLowerCase().includes(modelSearch.toLowerCase()));
   const visibleModels = matchingModels.filter((model) => modelFilter === 'all' || (modelFilter === 'selected' ? selected.includes(model) : !selected.includes(model)));
   const selectedVisible = visibleModels.filter((model) => selected.includes(model)).length;
-  const startIndex = Math.max(0, Math.floor(listScrollTop / modelRowHeight) - 4);
+  const startIndex = Math.min(visibleModels.length, Math.max(0, Math.floor(listScrollTop / modelRowHeight) - 4));
   const endIndex = Math.min(visibleModels.length, Math.ceil((listScrollTop + listViewportHeight) / modelRowHeight) + 4);
   const renderedModels = visibleModels.slice(startIndex, endIndex);
 
@@ -395,14 +414,14 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
     try {
       const result = await api<{ models: string[]; fetchedAt: string | null; cached: boolean }>(`/api/providers/${provider.id}/models${force ? '?refresh=1' : ''}`);
       setModels(result.models); setFetchedAt(result.fetchedAt);
-      const stillAvailable = provider.selectedModels.filter((model) => result.models.includes(model));
-      setSelected((current) => current.length ? current.filter((model) => result.models.includes(model)) : stillAvailable);
+      setListScrollTop(0); modelListRef.current?.scrollTo({ top: 0 });
+      setSelected((current) => current.filter((model) => result.models.includes(model)));
       setChatModels((current) => current.filter((model) => result.models.includes(model)));
       setImageModels((current) => current.filter((model) => result.models.includes(model)));
     } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load models.'); }
     finally { setLoadingModels(false); }
   }, [provider.id, provider.keyCount, provider.baseUrl, provider.selectedModels]);
-  useEffect(() => { setSelected(provider.selectedModels); setChatModels(provider.chatModels); setImageModels(provider.imageModels); setModels([]); setModelError(''); setFetchedAt(null); }, [provider.id]);
+  useEffect(() => { setSelected(provider.selectedModels); setChatModels(provider.chatModels); setImageModels(provider.imageModels); setModels([]); setModelError(''); setFetchedAt(null); setListScrollTop(0); }, [provider.id, provider.baseUrl]);
   useEffect(() => { if (provider.keyCount) void loadModels(); }, [provider.id, provider.keyCount, provider.baseUrl]);
   useEffect(() => {
     const updateRowHeight = () => setModelRowHeight(window.innerWidth <= 680 ? MODEL_ROW_HEIGHT_MOBILE : MODEL_ROW_HEIGHT_DESKTOP);
@@ -487,17 +506,25 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   </>;
 }
 
-function ApiAccess({ gatewayUrl, providers, onCopy, copied, navigate }: { gatewayUrl: string; providers: Provider[]; onCopy: (text: string, label?: string) => void; copied: boolean; navigate: (path: string) => void }) {
-  const modelNames = [...new Set(providers.filter((provider) => provider.enabled && provider.keyCount > 0).flatMap((provider) => provider.selectedModels))];
-  const code = `curl ${gatewayUrl}/chat/completions \\\n  -H "Authorization: Bearer local-gateway" \\\n  -H "Content-Type: application/json" \\\n  -d '{
+function ApiAccess({ gatewayUrl, providers, authRequired, onCopy, copied, navigate }: { gatewayUrl: string; providers: Provider[]; authRequired: boolean; onCopy: (text: string, label?: string) => void; copied: boolean; navigate: (path: string) => void }) {
+  const [modelNames, setModelNames] = useState<string[]>([]);
+  useEffect(() => {
+    let active = true;
+    void api<{ data: Array<{ id: string; capabilities?: string[] }> }>('/v1/models').then((result) => {
+      if (active) setModelNames(result.data.filter((model) => model.capabilities?.includes('chat')).map((model) => model.id));
+    }).catch(() => { if (active) setModelNames([]); });
+    return () => { active = false; };
+  }, [authRequired]);
+  const apiKeyPlaceholder = authRequired ? 'your-MULTI_ROUTER_TOKEN' : 'local-gateway';
+  const code = `curl ${gatewayUrl}/chat/completions \\\n  -H "Authorization: Bearer ${apiKeyPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{
     "model": "${modelNames[0] || 'select-a-model-first'}",
     "messages": [{ "role": "user", "content": "Hello!" }]
   }'`;
   return <><PageHeading eyebrow="DEVELOPER QUICK START" title="One endpoint. Your whole stack." subtitle="Point any OpenAI-compatible SDK at your local gateway. The router handles the rest." />
     {!modelNames.length && <div className="notice notice-models"><Boxes size={16} /><span>No models are exposed yet. Select models from a provider first.</span><button onClick={() => navigate('/models')}>Choose models</button></div>}
     <div className="access-layout"><div className="access-main"><section className="panel access-panel"><div className="step-heading"><div className="step-number">01</div><div><h2>Set your base URL</h2><p>Replace your provider URL with this single gateway address.</p></div></div><div className="copy-field"><div className="copy-field-icon"><Radio size={17} /></div><code>{gatewayUrl}</code><button className="copy-button" onClick={() => onCopy(gatewayUrl, 'Base URL copied')}><Copy size={14} /> Copy</button></div><div className="hint-line"><span className="hint-dot" /> Selected model IDs are listed at <code>{gatewayUrl}/models</code></div></section>
-      <section className="panel access-panel"><div className="step-heading"><div className="step-number">02</div><div><h2>Send your first request</h2><p>Use an exact model ID that you selected in Models.</p></div><button className="copy-icon" onClick={() => onCopy(code, 'Example copied')} title="Copy example"><Copy size={15} /></button></div><div className="code-window"><div className="code-head"><div className="window-dots"><i /><i /><i /></div><span>TERMINAL · CURL</span><button onClick={() => onCopy(code, 'Example copied')}><Copy size={13} />{copied ? 'Copied' : 'Copy'}</button></div><pre><code>{code}</code></pre></div><p className="code-note"><LockKeyhole size={13} /> The client-side bearer value is currently not used for provider authentication. Upstream keys are selected by the local gateway.</p></section>
-      <section className="panel access-panel sdk-panel"><div className="step-heading"><div className="step-number">03</div><div><h2>Use any OpenAI SDK</h2><p>Just change the base URL. Keep your app code.</p></div></div><div className="sdk-row"><div className="sdk-name"><div className="sdk-icon"><Terminal size={16} /></div><div><strong>Node.js</strong><span>openai package</span></div></div><code className="sdk-install">npm install openai</code></div><div className="sdk-snippet"><pre>{`import OpenAI from "openai";\n\nconst ai = new OpenAI({\n  baseURL: "${gatewayUrl}",\n  apiKey: "local-gateway"\n});\n\nconst response = await ai.chat.completions.create({\n  model: "${modelNames[0] || 'select-a-model-first'}",\n  messages: [{ role: "user", content: "Hello!" }]\n});`}</pre></div></section></div>
+      <section className="panel access-panel"><div className="step-heading"><div className="step-number">02</div><div><h2>Send your first request</h2><p>Use an exact model ID that you selected in Models.</p></div><button className="copy-icon" onClick={() => onCopy(code, 'Example copied')} title="Copy example"><Copy size={15} /></button></div><div className="code-window"><div className="code-head"><div className="window-dots"><i /><i /><i /></div><span>TERMINAL · CURL</span><button onClick={() => onCopy(code, 'Example copied')}><Copy size={13} />{copied ? 'Copied' : 'Copy'}</button></div><pre><code>{code}</code></pre></div><p className="code-note"><LockKeyhole size={13} /> {authRequired ? 'Use the MULTI_ROUTER_TOKEN value configured on the gateway.' : 'Loopback mode accepts a placeholder bearer value; provider keys are selected by the local gateway.'}</p></section>
+      <section className="panel access-panel sdk-panel"><div className="step-heading"><div className="step-number">03</div><div><h2>Use any OpenAI SDK</h2><p>Just change the base URL. Keep your app code.</p></div></div><div className="sdk-row"><div className="sdk-name"><div className="sdk-icon"><Terminal size={16} /></div><div><strong>Node.js</strong><span>openai package</span></div></div><code className="sdk-install">npm install openai</code></div><div className="sdk-snippet"><pre>{`import OpenAI from "openai";\n\nconst ai = new OpenAI({\n  baseURL: "${gatewayUrl}",\n  apiKey: "${apiKeyPlaceholder}"\n});\n\nconst response = await ai.chat.completions.create({\n  model: "${modelNames[0] || 'select-a-model-first'}",\n  messages: [{ role: "user", content: "Hello!" }]\n});`}</pre></div></section></div>
     <aside className="access-aside"><div className="aside-card aside-security"><div className="aside-icon"><ShieldCheck size={18} /></div><h3>Local-first by default</h3><p>Your dashboard and credentials run on your device in Termux. No cloud account. No data collection.</p><div className="aside-line"><Check size={14} /> Keys stay on this device</div><div className="aside-line"><Check size={14} /> Only selected models are public</div><div className="aside-line"><Check size={14} /> Fail over automatically</div></div><div className="aside-card"><div className="aside-mini-heading"><span className="live-dot" />ROUTING STATUS</div><div className="routing-metric"><strong>{providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0).length}</strong><span>ready routes</span></div><div className="routing-metric"><strong>{modelNames.length}</strong><span>public models</span></div><div className="routing-progress"><span style={{ width: `${Math.min(modelNames.length * 25, 100)}%` }} /></div><button className="aside-action" onClick={() => navigate('/models')}>Manage models <ArrowRight size={14} /></button></div><div className="aside-tip"><div><Sparkles size={15} />TIP</div><p>Enable the same model ID from more than one provider to create an automatic failover route.</p></div></aside></div>
   </>;
 }
@@ -508,20 +535,25 @@ function ReportsPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
+  const loadSequence = useRef(0);
   const load = useCallback(async (offset = 0, append = false) => {
-    if (append) setLoadingMore(true); else setLoading(true);
+    const sequence = ++loadSequence.current;
+    if (append) setLoadingMore(true); else { setLoading(true); setLoadingMore(false); }
     setError('');
     try {
       const result = await api<ReportData>(`/api/reports?period=${period}&limit=50&offset=${offset}`);
-      setData((current) => append && current ? { ...result, records: [...current.records, ...result.records] } : result);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load local reports.'); }
-    finally { setLoading(false); setLoadingMore(false); }
+      if (sequence === loadSequence.current) setData((current) => append && current ? { ...result, records: [...current.records, ...result.records] } : result);
+    } catch (cause) {
+      if (sequence === loadSequence.current) setError(cause instanceof Error ? cause.message : 'Could not load local reports.');
+    } finally {
+      if (sequence === loadSequence.current) { setLoading(false); setLoadingMore(false); }
+    }
   }, [period]);
   useEffect(() => { setData(null); void load(); }, [load]);
   const summary = data?.summary;
   return <>
-    <PageHeading eyebrow="LOCAL USAGE ANALYTICS" title="Reports" subtitle="Request outcomes and provider-reported token usage, stored on this device." action={<button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} /> Refresh</button>} />
-    <div className="report-toolbar"><div className="report-periods" role="group" aria-label="Report time range">{([['day','24 hours'],['week','7 days'],['month','30 days'],['lifetime','Lifetime']] as const).map(([key,label]) => <button key={key} className={period === key ? 'selected' : ''} onClick={() => setPeriod(key)}>{label}</button>)}</div><span className="report-local-note"><ShieldCheck size={14} /> Prompts and responses are never included in these reports</span></div>
+    <PageHeading eyebrow="LOCAL USAGE ANALYTICS" title="Reports" subtitle="Request outcomes and provider-reported token usage, stored on this device." action={<button className="button button-secondary" onClick={() => void load()} disabled={loading || loadingMore}><RefreshCw size={15} className={loading ? 'spin' : ''} /> Refresh</button>} />
+    <div className="report-toolbar"><div className="report-periods" role="group" aria-label="Report time range">{([['day','24 hours'],['week','7 days'],['month','30 days'],['lifetime','Lifetime']] as const).map(([key,label]) => <button key={key} className={period === key ? 'selected' : ''} onClick={() => { if (period !== key) { loadSequence.current += 1; setPeriod(key); } }}>{label}</button>)}</div><span className="report-local-note"><ShieldCheck size={14} /> Prompts and responses are never included in these reports</span></div>
     {error && <div className="notice notice-error"><TriangleAlert size={15} /><span>{error}</span><button onClick={() => void load()}>Retry</button></div>}
     {loading && !data ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading local reports…</div> : <>
       <div className="report-stat-grid">
@@ -569,39 +601,128 @@ function ReportRecordRow({record}:{record:RequestReport}) {
 type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string;capabilities?:string[]};
 type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
 function ChatPage() {
-  const [models,setModels]=useState<ChatModel[]>([]);const [model,setModel]=useState('');const [messages,setMessages]=useState<ChatLine[]>([]);const [input,setInput]=useState('');const [loadingModels,setLoadingModels]=useState(true);const [sending,setSending]=useState(false);const [error,setError]=useState('');const [modelError,setModelError]=useState('');const endRef=useRef<HTMLDivElement>(null);
-  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');const available=result.data.filter((item)=>item.capabilities?.includes('chat'));setModels(available);setModel((current)=>available.some((item)=>item.id===current)?current:available[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load gateway models.');}finally{setLoadingModels(false);}},[]);
-  useEffect(()=>{void loadModels();},[loadModels]);
-  useEffect(()=>{endRef.current?.scrollIntoView({behavior:'smooth',block:'end'});},[messages,sending]);
-  async function sendMessage(event?:React.FormEvent){event?.preventDefault();const prompt=input.trim();if(!prompt||!model||sending)return;const userLine:ChatLine={id:crypto.randomUUID(),role:'user',content:prompt};const history=[...messages,userLine];setMessages(history);setInput('');setError('');setSending(true);try{const response=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,messages:history.map(({role,content})=>({role,content})),stream:false})});const payload=await response.json().catch(()=>({}));if(!response.ok)throw new Error(payload.error?.message||payload.error||`Request failed (${response.status})`);const raw=payload.choices?.[0]?.message?.content;const content=typeof raw==='string'?raw:Array.isArray(raw)?raw.map((part:any)=>part.text??'').join(''):payload.choices?.[0]?.message?.tool_calls?JSON.stringify(payload.choices[0].message.tool_calls,null,2):'The provider returned an empty assistant message.';const usage=payload.usage?`${formatTokens(payload.usage.prompt_tokens??payload.usage.input_tokens)} input · ${formatTokens(payload.usage.completion_tokens??payload.usage.output_tokens)} output tokens`:undefined;setMessages((current)=>[...current,{id:crypto.randomUUID(),role:'assistant',content,usage}]);}catch(cause){setError(cause instanceof Error?cause.message:'Request failed. Check the model/provider connection.');}finally{setSending(false);}}
-  const selected=models.find((item)=>item.id===model);
-  return <><PageHeading eyebrow="LOCAL AI PLAYGROUND" title="Chat" subtitle="Test any exposed model through your local OpenAI-compatible gateway." action={<button className="button button-secondary" onClick={()=>{setMessages([]);setError('');}} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>}/>
-    <section className="panel chat-playground"><div className="chat-toolbar"><label><span>MODEL</span><select value={model} onChange={(event)=>setModel(event.target.value)} disabled={loadingModels||!models.length}>{models.map((item)=><option key={item.id} value={item.id}>{item.id}{item.provider?` · ${item.provider}`:item.owned_by==='multi-router'?' · pooled failover':''}</option>)}</select></label><button className="icon-button" aria-label="Refresh model list" onClick={()=>void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels?'spin':''}/></button>{selected&&<span className="chat-model-hint">{selected.provider?`Pinned to ${selected.provider}`:selected.owned_by==='multi-router'?'Provider failover pool':`Provider · ${selected.owned_by}`}</span>}</div>
-      {modelError&&<div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={()=>void loadModels()}>Retry</button></div>}
-      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty"><Boxes size={22}/><strong>No chat models enabled</strong><span>Open Models and enable the Chat capability for at least one selected model.</span></div>}
-      <div className="chat-messages">{messages.length===0&&!loadingModels&&models.length>0&&<div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={()=>setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message)=><article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role==='user'?'You':'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage&&<small>{message.usage}</small>}</article>)}{sending&&<article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Thinking…</div></article>}<div ref={endRef}/></div>
-      {error&&<div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
-      <form className="chat-composer" onSubmit={(event)=>void sendMessage(event)}><textarea value={input} onChange={(event)=>setInput(event.target.value)} onKeyDown={(event)=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void sendMessage();}}} placeholder={models.length?'Message your model…':'Select a model to start'} disabled={!model||sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim()||!model||sending}>{sending?<LoaderCircle size={16} className="spin"/>:<Send size={16}/>}Send</button></div></form>
+  const [models, setModels] = useState<ChatModel[]>([]);
+  const [model, setModel] = useState('');
+  const [messages, setMessages] = useState<ChatLine[]>([]);
+  const [input, setInput] = useState('');
+  const [loadingModels, setLoadingModels] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [modelError, setModelError] = useState('');
+  const endRef = useRef<HTMLDivElement>(null);
+  const requestController = useRef<AbortController | null>(null);
+  const loadModels = useCallback(async () => {
+    setLoadingModels(true); setModelError('');
+    try {
+      const result = await api<{ data: ChatModel[] }>('/v1/models');
+      const available = result.data.filter((item) => item.capabilities?.includes('chat'));
+      setModels(available);
+      setModel((current) => available.some((item) => item.id === current) ? current : available[0]?.id ?? '');
+    } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load gateway models.'); }
+    finally { setLoadingModels(false); }
+  }, []);
+  useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
+
+  async function sendMessage(event?: React.FormEvent) {
+    event?.preventDefault();
+    const prompt = input.trim();
+    if (!prompt || !model || sending) return;
+    const userLine: ChatLine = { id: crypto.randomUUID(), role: 'user', content: prompt };
+    const history = [...messages, userLine];
+    const controller = new AbortController();
+    requestController.current = controller;
+    setMessages(history); setInput(''); setError(''); setSending(true);
+    try {
+      const response = await gatewayFetch('/v1/chat/completions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ model, messages: history.map(({ role, content }) => ({ role, content })), stream: false }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || `Request failed (${response.status})`);
+      const raw = payload.choices?.[0]?.message?.content;
+      const content = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map((part: any) => part.text ?? '').join('')
+        : payload.choices?.[0]?.message?.tool_calls ? JSON.stringify(payload.choices[0].message.tool_calls, null, 2) : 'The provider returned an empty assistant message.';
+      const usage = payload.usage ? `${formatTokens(payload.usage.prompt_tokens ?? payload.usage.input_tokens)} input · ${formatTokens(payload.usage.completion_tokens ?? payload.usage.output_tokens)} output tokens` : undefined;
+      setMessages((current) => [...current, { id: crypto.randomUUID(), role: 'assistant', content, usage }]);
+    } catch (cause) {
+      setError(controller.signal.aborted ? 'Request cancelled.' : cause instanceof Error ? cause.message : 'Request failed. Check the model/provider connection.');
+    } finally {
+      if (requestController.current === controller) requestController.current = null;
+      setSending(false);
+    }
+  }
+  function clearChat() { if (sending) return; setMessages([]); setError(''); }
+  const selected = models.find((item) => item.id === model);
+  return <><PageHeading eyebrow="LOCAL AI PLAYGROUND" title="Chat" subtitle="Test any exposed model through your local OpenAI-compatible gateway." action={sending
+    ? <button className="button button-secondary" onClick={() => requestController.current?.abort()}><X size={15}/> Stop response</button>
+    : <button className="button button-secondary" onClick={clearChat} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>} />
+    <section className="panel chat-playground">
+      <div className="chat-toolbar"><label><span>MODEL</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · pooled failover' : ''}</option>)}</select></label><button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>{selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}</div>
+      {modelError && <div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={() => void loadModels()}>Retry</button></div>}
+      {!loadingModels && !models.length && !modelError && <div className="chat-empty"><Boxes size={22}/><strong>No chat models enabled</strong><span>Open Models and enable the Chat capability for at least one selected model.</span></div>}
+      <div className="chat-messages">{messages.length === 0 && !loadingModels && models.length > 0 && <div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={() => setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role === 'user' ? 'You' : 'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage && <small>{message.usage}</small>}</article>)}{sending && <article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Trying providers · stop any time…</div></article>}<div ref={endRef}/></div>
+      {error && <div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
+      <form className="chat-composer" onSubmit={(event) => void sendMessage(event)}><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder={models.length ? 'Message your model…' : 'Select a model to start'} disabled={!model || sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim() || !model || sending}>{sending ? <LoaderCircle size={16} className="spin"/> : <Send size={16}/>}Send</button></div></form>
       <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts go to the selected upstream provider. They are not stored in local reports or activity logs.</span></div>
     </section>
   </>;
 }
 
 type GeneratedImage={url?:string;b64_json?:string;revised_prompt?:string};
-function ImagesPage({navigate}:{navigate:(path:string)=>void}) {
-  const [models,setModels]=useState<ChatModel[]>([]);const [model,setModel]=useState('');const [prompt,setPrompt]=useState('');const [size,setSize]=useState('1024x1024');const [images,setImages]=useState<GeneratedImage[]>([]);const [loadingModels,setLoadingModels]=useState(true);const [generating,setGenerating]=useState(false);const [error,setError]=useState('');const [modelError,setModelError]=useState('');
-  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');const available=result.data.filter((item)=>item.capabilities?.includes('image_generation'));setModels(available);setModel((current)=>available.some((item)=>item.id===current)?current:available[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load image models.');}finally{setLoadingModels(false);}},[]);
-  useEffect(()=>{void loadModels();},[loadModels]);
-  async function generate(event:React.FormEvent){event.preventDefault();if(!model||!prompt.trim()||generating)return;setGenerating(true);setError('');setImages([]);try{const response=await fetch('/v1/images/generations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,prompt:prompt.trim(),size,n:1})});const payload=await response.json().catch(()=>({}));if(!response.ok)throw new Error(payload.error?.message||payload.error||`Image request failed (${response.status})`);if(!Array.isArray(payload.data)||!payload.data.length)throw new Error('The provider returned no image data.');setImages(payload.data);}catch(cause){setError(cause instanceof Error?cause.message:'Image generation failed. Check the provider and retry.');}finally{setGenerating(false);}}
-  const selected=models.find((item)=>item.id===model);
-  return <><PageHeading eyebrow="LOCAL IMAGE PLAYGROUND" title="Images" subtitle="Generate images through the OpenAI-compatible images endpoint." action={<button className="button button-secondary" onClick={()=>void loadModels()} disabled={loadingModels}><RefreshCw size={15} className={loadingModels?'spin':''}/> Refresh models</button>}/>
+function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
+  const [models, setModels] = useState<ChatModel[]>([]);
+  const [model, setModel] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [size, setSize] = useState('1024x1024');
+  const [images, setImages] = useState<GeneratedImage[]>([]);
+  const [loadingModels, setLoadingModels] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState('');
+  const [modelError, setModelError] = useState('');
+  const requestController = useRef<AbortController | null>(null);
+  const loadModels = useCallback(async () => {
+    setLoadingModels(true); setModelError('');
+    try {
+      const result = await api<{ data: ChatModel[] }>('/v1/models');
+      const available = result.data.filter((item) => item.capabilities?.includes('image_generation'));
+      setModels(available);
+      setModel((current) => available.some((item) => item.id === current) ? current : available[0]?.id ?? '');
+    } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load image models.'); }
+    finally { setLoadingModels(false); }
+  }, []);
+  useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
+  async function generate(event: React.FormEvent) {
+    event.preventDefault();
+    if (!model || !prompt.trim() || generating) return;
+    const controller = new AbortController();
+    requestController.current = controller;
+    setGenerating(true); setError(''); setImages([]);
+    try {
+      const response = await gatewayFetch('/v1/images/generations', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ model, prompt: prompt.trim(), size, n: 1 }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || `Image request failed (${response.status})`);
+      if (!Array.isArray(payload.data) || !payload.data.length) throw new Error('The provider returned no image data.');
+      setImages(payload.data);
+    } catch (cause) {
+      setError(controller.signal.aborted ? 'Image generation cancelled.' : cause instanceof Error ? cause.message : 'Image generation failed. Check the provider and retry.');
+    } finally {
+      if (requestController.current === controller) requestController.current = null;
+      setGenerating(false);
+    }
+  }
+  const selected = models.find((item) => item.id === model);
+  return <><PageHeading eyebrow="LOCAL IMAGE PLAYGROUND" title="Images" subtitle="Generate images through the OpenAI-compatible images endpoint." action={<button className="button button-secondary" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={15} className={loadingModels ? 'spin' : ''}/> Refresh models</button>}/>
     <div className="image-playground-layout"><section className="panel image-controls"><div className="image-panel-heading"><div className="image-panel-icon"><ImageIcon size={19}/></div><div><h2>Image generation</h2><p>Only models explicitly marked for image generation are routed here.</p></div></div>
-      {modelError&&<div className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={()=>void loadModels()}>Retry</button></div>}
-      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty image-model-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={()=>navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
-      {models.length>0&&<form className="image-form" onSubmit={(event)=>void generate(event)}><label className="field-label">Image model<select value={model} onChange={(event)=>setModel(event.target.value)}>{models.map((item)=><option key={item.id} value={item.id}>{item.id}{item.provider?` · ${item.provider}`:item.owned_by==='multi-router'?' · failover pool':''}</option>)}</select></label>{selected&&<div className="image-route-note"><Route size={14}/>{selected.provider?`Pinned to ${selected.provider}`:selected.owned_by==='multi-router'?'Failover across image-enabled providers':`Route · ${selected.owned_by}`}</div>}<label className="field-label">Prompt<textarea value={prompt} onChange={(event)=>setPrompt(event.target.value)} rows={5} placeholder="Describe the image you want to generate…"/></label><label className="field-label">Size<select value={size} onChange={(event)=>setSize(event.target.value)}><option value="1024x1024">Square · 1024 × 1024</option><option value="1024x1536">Portrait · 1024 × 1536</option><option value="1536x1024">Landscape · 1536 × 1024</option><option value="512x512">Small · 512 × 512</option></select></label>{error&&<div className="chat-error image-error"><TriangleAlert size={15}/><span>{error}</span></div>}<button className="button button-primary image-generate-button" disabled={!prompt.trim()||!model||generating}>{generating?<LoaderCircle size={16} className="spin"/>:<ImageIcon size={16}/>} {generating?'Generating…':'Generate image'}</button></form>}
-      {loadingModels&&!models.length&&<div className="loading-card"><LoaderCircle size={18} className="spin"/> Finding image-capable models…</div>}
+      {modelError && <div className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
+      {!loadingModels && !models.length && !modelError && <div className="chat-empty image-model-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
+      {models.length > 0 && <form className="image-form" onSubmit={(event) => void generate(event)}><label className="field-label">Image model<select value={model} onChange={(event) => setModel(event.target.value)} disabled={generating}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · failover pool' : ''}</option>)}</select></label>{selected && <div className="image-route-note"><Route size={14}/>{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Failover across image-enabled providers' : `Route · ${selected.owned_by}`}</div>}<label className="field-label">Prompt<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} placeholder="Describe the image you want to generate…" disabled={generating}/></label><label className="field-label">Size<select value={size} onChange={(event) => setSize(event.target.value)} disabled={generating}><option value="1024x1024">Square · 1024 × 1024</option><option value="1024x1536">Portrait · 1024 × 1536</option><option value="1536x1024">Landscape · 1536 × 1024</option><option value="512x512">Small · 512 × 512</option></select></label>{error && <div className="chat-error image-error"><TriangleAlert size={15}/><span>{error}</span></div>}<button className="button button-primary image-generate-button" disabled={!prompt.trim() || !model || generating}>{generating ? <LoaderCircle size={16} className="spin"/> : <ImageIcon size={16}/>} {generating ? 'Generating…' : 'Generate image'}</button></form>}
+      {loadingModels && !models.length && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Finding image-capable models…</div>}
       <div className="chat-privacy image-privacy"><LockKeyhole size={13}/><span>Prompts are sent to the chosen provider for generation, but are not stored in local reports.</span></div>
-    </section><section className="panel image-results"><div className="report-section-heading"><div><h2>Result</h2><p>{images.length?`${images.length} image${images.length===1?'':'s'} returned`:'Your generated image will appear here'}</p></div>{images.length>0&&<button className="text-button" onClick={()=>setImages([])}>Clear result <X size={13}/></button>}</div>{generating?<div className="image-result-empty"><LoaderCircle size={25} className="spin"/><strong>Creating your image…</strong><span>This can take a little while. You can stay on this page.</span></div>:images.length?images.map((image,index)=>{const src=image.url??(image.b64_json?`data:image/png;base64,${image.b64_json}`:'');return <figure className="generated-image" key={`${index}-${image.url??'base64'}`}>{src?<img src={src} alt={image.revised_prompt||`Generated image ${index+1}`}/>:<div className="image-result-empty">No preview available for this response.</div>}{image.revised_prompt&&<figcaption>{image.revised_prompt}</figcaption>}{src&&<a className="button button-secondary" href={src} download={`multi-router-image-${index+1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}</figure>}):<div className="image-result-empty"><div className="image-empty-icon"><ImageIcon size={26}/></div><strong>Ready when you are</strong><span>Pick an image model and describe what to create.</span></div>}</section></div>
+    </section><section className="panel image-results"><div className="report-section-heading"><div><h2>Result</h2><p>{images.length ? `${images.length} image${images.length === 1 ? '' : 's'} returned` : 'Your generated image will appear here'}</p></div>{images.length > 0 && <button className="text-button" onClick={() => setImages([])}>Clear result <X size={13}/></button>}</div>{generating ? <div className="image-result-empty"><LoaderCircle size={25} className="spin"/><strong>Creating your image…</strong><span>You can stop the upstream request at any time.</span><button className="button button-secondary" onClick={() => requestController.current?.abort()}><X size={14}/> Stop generation</button></div> : images.length ? images.map((image, index) => { const src = image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : ''); return <figure className="generated-image" key={`${index}-${image.url ?? 'base64'}`}>{src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="image-result-empty">No preview available for this response.</div>}{image.revised_prompt && <figcaption>{image.revised_prompt}</figcaption>}{src && <a className="button button-secondary" href={src} download={`multi-router-image-${index + 1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}</figure>; }) : <div className="image-result-empty"><div className="image-empty-icon"><ImageIcon size={26}/></div><strong>Ready when you are</strong><span>Pick an image model and describe what to create.</span></div>}</section></div>
   </>;
 }
 

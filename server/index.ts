@@ -1,8 +1,11 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { Agent, setGlobalDispatcher } from 'undici';
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
-import { appendFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { appendFile, chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,6 +23,7 @@ type Provider = {
   enabled: boolean;
   createdAt: string;
 };
+type ProviderHealth = { state: 'unknown' | 'healthy' | 'failing'; lastAttemptAt: string | null; lastError?: string };
 type Activity = {
   id: string;
   requestId: string;
@@ -53,12 +57,16 @@ const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
 const isCompiled = path.basename(path.dirname(here)) === 'build';
 const projectRoot = path.resolve(here, isCompiled ? '../..' : '..');
-const dataDir = path.join(projectRoot, 'data');
+const dataDir = process.env.MULTI_ROUTER_DATA_DIR ? path.resolve(process.env.MULTI_ROUTER_DATA_DIR) : path.join(projectRoot, 'data');
 const storePath = path.join(dataDir, 'multi-router.json');
 const reportsPath = path.join(dataDir, 'request-reports.jsonl');
+const gatewayToken = process.env.MULTI_ROUTER_TOKEN?.trim() || '';
 const emptyStore = (): Store => ({ providers: [], activity: [] });
 let store: Store = emptyStore();
 let writeQueue = Promise.resolve();
+let activitySaveTimer: ReturnType<typeof setTimeout> | undefined;
+let activeGatewayRequests = 0;
+const providerHealth = new Map<string, ProviderHealth>();
 const preferredKeys = new Map<string, string>();
 const MAX_UPSTREAM_ATTEMPTS = 30;
 function orderedKeyIndexes(provider: Provider) {
@@ -75,20 +83,53 @@ function keyAttemptPlan(routes: ModelRoute[]) {
 }
 
 async function saveStore() {
+  const snapshot = JSON.stringify(store, null, 2);
   const write = writeQueue.catch(() => undefined).then(async () => {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
-    await writeFile(storePath, JSON.stringify(store, null, 2), { mode: 0o600 });
-    await chmod(storePath, 0o600).catch(() => undefined);
+    const backupPath = `${storePath}.bak`;
+    try {
+      await copyFile(storePath, backupPath);
+      await chmod(backupPath, 0o600).catch(() => undefined);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const tempPath = `${storePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tempPath, snapshot, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await chmod(tempPath, 0o600).catch(() => undefined);
+      await rename(tempPath, storePath);
+    } catch (error) {
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
   });
   writeQueue = write.catch(() => undefined);
   return write;
 }
 let reportWriteQueue = Promise.resolve();
+const MAX_REPORT_FILE_BYTES = 16 * 1024 * 1024;
+const REPORT_RETAIN_BYTES = 12 * 1024 * 1024;
 async function saveReport(report: RequestReport) {
   const write = reportWriteQueue.then(async () => {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     await appendFile(reportsPath, `${JSON.stringify(report)}\n`, { encoding: 'utf8', mode: 0o600 });
     await chmod(reportsPath, 0o600).catch(() => undefined);
+    const info = await stat(reportsPath);
+    if (info.size > MAX_REPORT_FILE_BYTES) {
+      const contents = await readFile(reportsPath, 'utf8');
+      const tail = contents.slice(-REPORT_RETAIN_BYTES);
+      const firstNewline = tail.indexOf('\n');
+      const retained = firstNewline < 0 ? `${JSON.stringify(report)}\n` : tail.slice(firstNewline + 1);
+      const tempPath = `${reportsPath}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tempPath, retained, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await chmod(tempPath, 0o600).catch(() => undefined);
+        await rename(tempPath, reportsPath);
+      } catch (error) {
+        await unlink(tempPath).catch(() => undefined);
+        throw error;
+      }
+    }
   });
   reportWriteQueue = write.catch(() => undefined);
   return write;
@@ -117,30 +158,62 @@ function uniqueModelAlias(name: string, used: Set<string>) {
 }
 
 async function loadStore() {
-  try {
-    const loaded = JSON.parse(await readFile(storePath, 'utf8')) as Partial<Store>;
-    const usedAliases = new Set<string>();
-    store = {
-      providers: Array.isArray(loaded.providers) ? loaded.providers.map((item: any) => ({
-        ...item,
-        modelAlias: typeof item.modelAlias === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.modelAlias) && !usedAliases.has(item.modelAlias)
-          ? (usedAliases.add(item.modelAlias), item.modelAlias)
-          : uniqueModelAlias(typeof item.name === 'string' ? item.name : 'provider', usedAliases),
-        keys: Array.isArray(item.keys) ? item.keys : [],
-        // Migrate configurations made before provider model selection existed.
-        selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
-        chatModels: Array.isArray(item.chatModels) ? item.chatModels : (Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : [])),
-        imageModels: Array.isArray(item.imageModels) ? item.imageModels : [],
-        availableModels: Array.isArray(item.availableModels) ? item.availableModels : [],
-        modelsFetchedAt: typeof item.modelsFetchedAt === 'string' ? item.modelsFetchedAt : null,
-      })) : [],
-      activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60).map((item: any) => ({ ...item, requestId: typeof item.requestId === 'string' ? item.requestId : item.id })) : [],
-    };
-  } catch {
-    store = emptyStore();
+  let raw: string;
+  try { raw = await readFile(storePath, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    try {
+      raw = await readFile(`${storePath}.bak`, 'utf8');
+      console.error('Primary configuration is missing; recovering the atomic backup.');
+    } catch (backupError) {
+      if ((backupError as NodeJS.ErrnoException).code !== 'ENOENT') throw backupError;
+      store = emptyStore(); return;
+    }
   }
+  let loaded: Partial<Store>;
+  try {
+    loaded = JSON.parse(raw) as Partial<Store>;
+    if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded) || !Array.isArray(loaded.providers)) {
+      throw new Error('Configuration must contain a provider list.');
+    }
+  }
+  catch (error) {
+    const corruptPath = `${storePath}.corrupt-${Date.now()}`;
+    await rename(storePath, corruptPath).catch(() => undefined);
+    try {
+      loaded = JSON.parse(await readFile(`${storePath}.bak`, 'utf8')) as Partial<Store>;
+      console.error(`Configuration JSON was damaged; recovered the previous atomic backup. Damaged copy: ${corruptPath}`);
+    } catch {
+      store = emptyStore();
+      console.error(`Configuration JSON could not be read; preserved the damaged copy at ${corruptPath}. Starting with an empty in-memory configuration.`);
+      return;
+    }
+  }
+  const usedAliases = new Set<string>();
+  store = {
+    providers: Array.isArray(loaded.providers) ? loaded.providers.map((item: any) => ({
+      ...item,
+      modelAlias: typeof item.modelAlias === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.modelAlias) && !usedAliases.has(item.modelAlias)
+        ? (usedAliases.add(item.modelAlias), item.modelAlias)
+        : uniqueModelAlias(typeof item.name === 'string' ? item.name : 'provider', usedAliases),
+      keys: Array.isArray(item.keys) ? item.keys : [],
+      // Migrate configurations made before provider model selection existed.
+      selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
+      chatModels: Array.isArray(item.chatModels) ? item.chatModels : (Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : [])),
+      imageModels: Array.isArray(item.imageModels) ? item.imageModels : [],
+      availableModels: Array.isArray(item.availableModels) ? item.availableModels : [],
+      modelsFetchedAt: typeof item.modelsFetchedAt === 'string' ? item.modelsFetchedAt : null,
+    })) : [],
+    activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60).map((item: any) => ({ ...item, requestId: typeof item.requestId === 'string' ? item.requestId : item.id })) : [],
+  };
 }
-
+function updateProviderHealth(provider: Provider, result: 'success' | 'failed', detail?: string) {
+  providerHealth.set(provider.id, {
+    state: result === 'success' ? 'healthy' : 'failing',
+    lastAttemptAt: new Date().toISOString(),
+    ...(result === 'failed' && detail ? { lastError: detail.slice(0, 160) } : {}),
+  });
+}
 function publicProvider(provider: Provider) {
   return {
     id: provider.id,
@@ -148,6 +221,7 @@ function publicProvider(provider: Provider) {
     baseUrl: provider.baseUrl,
     modelAlias: provider.modelAlias,
     enabled: provider.enabled,
+    health: providerHealth.get(provider.id) ?? { state: 'unknown', lastAttemptAt: null },
     keyCount: provider.keys.length,
     preferredKeyIndex: provider.keys.length && preferredKeys.has(provider.id) ? Math.max(0, provider.keys.indexOf(preferredKeys.get(provider.id)!)) : null,
     keyHints: provider.keys.map((key, index) => `Key ${index + 1} ····${key.slice(-4)}`),
@@ -163,7 +237,11 @@ function publicProvider(provider: Provider) {
 function record(activity: Activity) {
   store.activity.unshift(activity);
   store.activity = store.activity.slice(0, 60);
-  void saveStore().catch(() => console.error('Could not persist local activity history.'));
+  if (activitySaveTimer) clearTimeout(activitySaveTimer);
+  activitySaveTimer = setTimeout(() => {
+    activitySaveTimer = undefined;
+    void saveStore().catch(() => console.error('Could not persist local activity history.'));
+  }, 1000);
 }
 
 function cleanBaseUrl(input: string) {
@@ -176,7 +254,25 @@ function endpoint(baseUrl: string, resource: string) {
 }
 
 function isRetryable(status: number) {
-  return status === 401 || status === 403 || status === 404 || status === 408 || status === 409 || status === 429 || status >= 500;
+  return status === 401 || status === 403 || status === 404 || status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
+}
+function retryAfterMilliseconds(headers: Headers) {
+  const milliseconds = headers.get('retry-after-ms');
+  if (milliseconds && Number.isFinite(Number(milliseconds)) && Number(milliseconds) >= 0) return Number(milliseconds);
+  const seconds = headers.get('retry-after');
+  if (!seconds) return 0;
+  if (Number.isFinite(Number(seconds)) && Number(seconds) >= 0) return Number(seconds) * 1000;
+  const date = Date.parse(seconds);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+async function honorRetryAfter(headers: Headers, signal: AbortSignal) {
+  let remaining = retryAfterMilliseconds(headers);
+  while (remaining > 0 && !signal.aborted) {
+    const wait = Math.min(remaining, 2_147_000_000);
+    try { await sleep(wait, undefined, { signal }); } catch { return false; }
+    remaining -= wait;
+  }
+  return !signal.aborted;
 }
 
 function providerById(id: string) {
@@ -254,6 +350,32 @@ function networkFailure(error: unknown) {
 }
 
 app.disable('x-powered-by');
+if (gatewayToken) {
+  app.use(['/api', '/v1'], (req, res, next) => {
+    const provided = req.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
+    const expectedBytes = Buffer.from(gatewayToken);
+    const providedBytes = Buffer.from(provided);
+    if (providedBytes.length !== expectedBytes.length || !timingSafeEqual(providedBytes, expectedBytes)) {
+      req.resume();
+      return res.status(401).json({ error: { message: 'Gateway token required.', type: 'authentication_error' } });
+    }
+    next();
+  });
+}
+const MAX_CONCURRENT_REQUESTS = 128;
+app.use((req, res, next) => {
+  if (activeGatewayRequests >= MAX_CONCURRENT_REQUESTS) {
+    req.resume();
+    res.set('Retry-After', '1');
+    return res.status(503).json({ error: { message: 'Gateway is at its concurrent request capacity; retry shortly.', type: 'server_busy' } });
+  }
+  activeGatewayRequests += 1;
+  let released = false;
+  const release = () => { if (!released) { released = true; activeGatewayRequests = Math.max(0, activeGatewayRequests - 1); } };
+  res.once('finish', release);
+  res.once('close', release);
+  next();
+});
 app.use(express.json({ limit: Infinity }));
 function asyncRoute(handler: (req: Request, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -265,6 +387,8 @@ app.get('/api/status', (_req, res) => {
   const active = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0 && provider.selectedModels.length > 0);
   res.json({
     ok: true,
+    ready: active.length > 0,
+    authRequired: Boolean(gatewayToken),
     service: 'Multi-Router',
     version: '0.2.0',
     providerCount: store.providers.length,
@@ -364,6 +488,7 @@ app.delete('/api/providers/:id', asyncRoute(async (req, res) => {
   store.providers = store.providers.filter((item) => item.id !== String(req.params.id));
   if (store.providers.length === before) return res.status(404).json({ error: 'Provider not found.' });
   preferredKeys.delete(String(req.params.id));
+  providerHealth.delete(String(req.params.id));
   await saveStore();
   res.status(204).end();
 }));
@@ -403,10 +528,12 @@ app.post('/api/providers/:id/keys/:index/test', asyncRoute(async (req, res) => {
       headers: { Authorization: `Bearer ${provider.keys[index]}` },
     });
     const durationMs = Date.now() - started;
-    if (response.ok) return res.json({ ok: true, message: 'Key is accepted by the provider.', status: response.status, durationMs });
+    if (response.ok) { updateProviderHealth(provider, 'success'); return res.json({ ok: true, message: 'Key is accepted by the provider.', status: response.status, durationMs }); }
+    updateProviderHealth(provider, 'failed', `HTTP ${response.status}`);
     return res.json({ ok: false, message: `Provider returned HTTP ${response.status}.`, status: response.status, durationMs });
   } catch (error) {
-    return res.json({ ok: false, message: networkFailure(error), durationMs: Date.now() - started });
+    const message = networkFailure(error); updateProviderHealth(provider, 'failed', message);
+    return res.json({ ok: false, message, durationMs: Date.now() - started });
   }
 }));
 
@@ -435,6 +562,7 @@ app.get('/api/providers/:id/models', asyncRoute(async (req, res) => {
         headers: { Authorization: `Bearer ${key}` },
       });
       if (upstream.ok) {
+        updateProviderHealth(provider, 'success');
         const payload = await upstream.json() as { data?: Array<{ id?: unknown }> };
         const models = Array.isArray(payload.data)
           ? [...new Set(payload.data.map((model) => model.id).filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))].sort((a, b) => a.localeCompare(b))
@@ -446,9 +574,10 @@ app.get('/api/providers/:id/models', asyncRoute(async (req, res) => {
         return res.json({ models, fetchedAt: provider.modelsFetchedAt, cached: false });
       }
       lastError = `Provider returned HTTP ${upstream.status} while listing models.`;
+      updateProviderHealth(provider, 'failed', lastError);
       if (!isRetryable(upstream.status)) break;
     } catch (error) {
-      lastError = networkFailure(error);
+      lastError = networkFailure(error); updateProviderHealth(provider, 'failed', lastError);
     }
   }
   res.status(502).json({ error: lastError });
@@ -465,11 +594,12 @@ app.post('/api/providers/:id/test', asyncRoute(async (req, res) => {
       const response = await fetch(endpoint(provider.baseUrl, 'models'), {
         headers: { Authorization: `Bearer ${key}` },
       });
-      if (response.ok) return res.json({ ok: true, message: 'Connection looks good.', durationMs: Date.now() - start });
+      if (response.ok) { updateProviderHealth(provider, 'success'); return res.json({ ok: true, message: 'Connection looks good.', durationMs: Date.now() - start }); }
       lastError = `Provider returned HTTP ${response.status}.`;
+      updateProviderHealth(provider, 'failed', lastError);
       if (!isRetryable(response.status)) break;
     } catch (error) {
-      lastError = networkFailure(error);
+      lastError = networkFailure(error); updateProviderHealth(provider, 'failed', lastError);
     }
   }
   res.status(502).json({ ok: false, error: lastError, durationMs: Date.now() - start });
@@ -477,24 +607,37 @@ app.post('/api/providers/:id/test', asyncRoute(async (req, res) => {
 
 app.get('/api/activity', (_req, res) => res.json({ activity: store.activity }));
 
+async function* reportLines(end?: number) {
+  if (end !== undefined && end < 0) return;
+  try {
+    const input = createReadStream(reportsPath, { encoding: 'utf8', ...(end === undefined ? {} : { end }) });
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    for await (const line of lines) yield line;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+function parseReportLine(line: string): RequestReport | undefined {
+  try {
+    const value = JSON.parse(line) as RequestReport;
+    if (!value || typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at))) return undefined;
+    return { ...value, task: value.task === 'image_generation' ? 'image_generation' : 'chat', attempts: Array.isArray(value.attempts) ? value.attempts : [] };
+  } catch { return undefined; }
+}
+
 app.get('/api/reports', asyncRoute(async (req, res) => {
   const period = ['day', 'week', 'month', 'lifetime'].includes(String(req.query.period)) ? String(req.query.period) : 'day';
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
   const offset = Math.max(0, Number(req.query.offset) || 0);
   try {
-    const raw = await readFile(reportsPath, 'utf8').catch(() => '');
-    const all = raw.split('\n').filter(Boolean).flatMap((line) => {
-      try {
-        const parsed = JSON.parse(line) as RequestReport;
-        return [{ ...parsed, task: parsed.task === 'image_generation' ? 'image_generation' : 'chat' }];
-      } catch { return []; }
+    const reportSize = await stat(reportsPath).then((info) => info.size).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return 0;
+      throw error;
     });
+    const reportEnd = reportSize - 1;
     const now = Date.now();
     const windows: Record<string, number> = { day: 24 * 60 * 60_000, week: 7 * 24 * 60 * 60_000, month: 30 * 24 * 60 * 60_000 };
     const since = period === 'lifetime' ? 0 : now - windows[period];
-    const filtered = all.filter((item) => Number.isFinite(Date.parse(item.at)) && Date.parse(item.at) >= since);
-    const newestFirst = [...filtered].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-    const records = newestFirst.slice(offset, offset + limit);
     const bucketMap = new Map<string, { key: string; label: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
     const addBucket = (key: string, label: string) => {
       if (!bucketMap.has(key)) bucketMap.set(key, { key, label, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 });
@@ -513,20 +656,21 @@ app.get('/api/reports', asyncRoute(async (req, res) => {
         const key = date.toISOString().slice(0, 10);
         addBucket(key, date.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' }));
       }
-    } else {
-      const earliest = filtered.reduce((min, item) => Math.min(min, Date.parse(item.at)), now);
-      const cursor = new Date(earliest); cursor.setUTCDate(1); cursor.setUTCHours(0, 0, 0, 0);
-      const end = new Date(now); end.setUTCDate(1); end.setUTCHours(0, 0, 0, 0);
-      while (cursor <= end) {
-        const key = cursor.toISOString().slice(0, 7);
-        addBucket(key, cursor.toLocaleDateString([], { month: 'short', year: '2-digit', timeZone: 'UTC' }));
-        cursor.setUTCMonth(cursor.getUTCMonth() + 1);
-      }
     }
-    let successes = 0; let failures = 0; let inputTokens = 0; let outputTokens = 0; let usageRecords = 0; let totalDuration = 0;
+    let total = 0; let chatRequests = 0; let successes = 0; let failures = 0;
+    let inputTokens = 0; let outputTokens = 0; let usageRecords = 0; let totalDuration = 0;
     const providers = new Map<string, { provider: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
     const models = new Map<string, { model: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
-    for (const item of filtered) {
+    const updateRow = (map: Map<string, any>, name: string, field: 'provider' | 'model', item: RequestReport, input: number, output: number) => {
+      const row = map.get(name) ?? { [field]: name, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 };
+      row.requests += 1; row.successes += item.result === 'success' ? 1 : 0; row.failures += item.result === 'failed' ? 1 : 0;
+      row.inputTokens += input; row.outputTokens += output; map.set(name, row);
+    };
+    for await (const line of reportLines(reportEnd)) {
+      const item = parseReportLine(line);
+      if (!item || Date.parse(item.at) < since) continue;
+      total += 1;
+      if (item.task !== 'image_generation') chatRequests += 1;
       if (item.result === 'success') successes += 1; else failures += 1;
       totalDuration += Number.isFinite(item.durationMs) ? item.durationMs : 0;
       const input = Number.isFinite(item.inputTokens) ? item.inputTokens! : 0;
@@ -534,28 +678,58 @@ app.get('/api/reports', asyncRoute(async (req, res) => {
       if (item.task !== 'image_generation' && (item.inputTokens !== undefined || item.outputTokens !== undefined)) usageRecords += 1;
       inputTokens += input; outputTokens += output;
       const date = new Date(item.at);
-      const key = period === 'day' ? String(Math.floor(date.getTime() / 3_600_000) * 3_600_000)
-        : period === 'lifetime' ? date.toISOString().slice(0, 7) : date.toISOString().slice(0, 10);
-      const bucket = bucketMap.get(key);
-      if (bucket) {
-        bucket.requests += 1;
-        if (item.result === 'success') bucket.successes += 1; else bucket.failures += 1;
-        bucket.inputTokens += input; bucket.outputTokens += output;
+      let bucketKey: string; let bucketLabel: string;
+      if (period === 'day') {
+        bucketKey = String(Math.floor(date.getTime() / 3_600_000) * 3_600_000);
+        bucketLabel = date.toLocaleTimeString([], { hour: 'numeric' });
+      } else if (period === 'lifetime') {
+        bucketKey = date.toISOString().slice(0, 7);
+        bucketLabel = date.toLocaleDateString([], { month: 'short', year: '2-digit', timeZone: 'UTC' });
+      } else {
+        bucketKey = date.toISOString().slice(0, 10);
+        bucketLabel = date.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' });
       }
-      const providerName = item.provider || 'No provider';
-      const providerRow = providers.get(providerName) ?? { provider: providerName, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 };
-      providerRow.requests += 1; providerRow.successes += item.result === 'success' ? 1 : 0; providerRow.failures += item.result === 'failed' ? 1 : 0; providerRow.inputTokens += input; providerRow.outputTokens += output; providers.set(providerName, providerRow);
-      const modelName = item.model || '(no model)';
-      const modelRow = models.get(modelName) ?? { model: modelName, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 };
-      modelRow.requests += 1; modelRow.successes += item.result === 'success' ? 1 : 0; modelRow.failures += item.result === 'failed' ? 1 : 0; modelRow.inputTokens += input; modelRow.outputTokens += output; models.set(modelName, modelRow);
+      addBucket(bucketKey, bucketLabel);
+      const bucket = bucketMap.get(bucketKey)!;
+      bucket.requests += 1; bucket.successes += item.result === 'success' ? 1 : 0; bucket.failures += item.result === 'failed' ? 1 : 0;
+      bucket.inputTokens += input; bucket.outputTokens += output;
+      updateRow(providers, item.provider || 'No provider', 'provider', item, input, output);
+      updateRow(models, item.model || '(no model)', 'model', item, input, output);
+    }
+    if (period === 'lifetime' && bucketMap.size) {
+      const firstKey = [...bucketMap.keys()].sort()[0];
+      const cursor = new Date(`${firstKey}-01T00:00:00.000Z`);
+      const end = new Date(now); end.setUTCDate(1); end.setUTCHours(0, 0, 0, 0);
+      while (cursor <= end) {
+        const key = cursor.toISOString().slice(0, 7);
+        addBucket(key, cursor.toLocaleDateString([], { month: 'short', year: '2-digit', timeZone: 'UTC' }));
+        cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+      }
+    }
+    const records: RequestReport[] = [];
+    if (total > offset) {
+      const firstChronologicalIndex = Math.max(0, total - offset - limit);
+      const lastChronologicalIndex = total - offset;
+      let chronologicalIndex = 0;
+      for await (const line of reportLines(reportEnd)) {
+        const item = parseReportLine(line);
+        if (!item || Date.parse(item.at) < since) continue;
+        if (chronologicalIndex >= firstChronologicalIndex && chronologicalIndex < lastChronologicalIndex) records.push(item);
+        chronologicalIndex += 1;
+      }
+      records.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
     }
     res.json({
-      period, summary: { requests: filtered.length, imageRequests: filtered.filter((item) => item.task === 'image_generation').length, successes, failures, inputTokens, outputTokens, usageRecords, unknownUsageRecords: filtered.filter((item) => item.task !== 'image_generation').length - usageRecords, averageDurationMs: filtered.length ? Math.round(totalDuration / filtered.length) : 0 },
-      series: [...bucketMap.values()], providers: [...providers.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
+      period,
+      summary: { requests: total, imageRequests: total - chatRequests, successes, failures, inputTokens, outputTokens, usageRecords,
+        unknownUsageRecords: chatRequests - usageRecords, averageDurationMs: total ? Math.round(totalDuration / total) : 0 },
+      series: [...bucketMap.values()].sort((a, b) => a.key.localeCompare(b.key)),
+      providers: [...providers.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
       models: [...models.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
-      records, offset, limit, hasMore: offset + records.length < newestFirst.length, total: newestFirst.length,
+      records, offset, limit, hasMore: offset + records.length < total, total,
     });
-  } catch {
+  } catch (error) {
+    console.error('Could not read local request reports:', error);
     res.status(500).json({ error: 'Could not read local request reports.' });
   }
 }));
@@ -583,6 +757,8 @@ app.get('/v1/models', (_req, res) => {
 app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) => {
   const requestStarted = Date.now();
   const requestId = randomUUID();
+  const upstreamController = new AbortController();
+  res.once('close', () => { if (!res.writableEnded) upstreamController.abort(); });
   const requestedModel = req.body?.model;
   const reportAttempts: ReportAttempt[] = [];
   let inputTokens: number | undefined;
@@ -601,12 +777,18 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
   const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
     reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
     finalProvider = provider.name;
+    updateProviderHealth(provider, result, detail);
     if (result === 'success') preferredKeys.set(provider.id, provider.keys[keyIndex]);
     record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
   };
-  if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
-    await persistOutcome('failed', 400, undefined, 'A model is required.');
-    return res.status(400).json({ error: { message: 'A model is required.', type: 'invalid_request_error' } });
+  const validMessages = Array.isArray(req.body?.messages) && req.body.messages.length > 0
+    && req.body.messages.every((message: any) => message && typeof message === 'object'
+      && typeof message.role === 'string' && message.role.trim().length > 0
+      && (typeof message.content === 'string' || Array.isArray(message.content)));
+  if (typeof requestedModel !== 'string' || !requestedModel.trim() || !validMessages) {
+    const message = 'A model and at least one valid chat message are required.';
+    await persistOutcome('failed', 400, undefined, message);
+    return res.status(400).json({ error: { message, type: 'invalid_request_error' } });
   }
   const candidates = getModelRoutes().filter((route) => route.id === requestedModel && route.provider.chatModels.includes(route.upstreamModel));
   if (!candidates.length) {
@@ -629,11 +811,16 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
           ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
         },
         body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
+        signal: upstreamController.signal,
       });
       if (!upstream.ok) {
         await upstream.text(); // Drain the failed response before trying another key/provider.
         finalMessage = `Upstream returned HTTP ${upstream.status}.`;
         recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+        if ([429, 503].includes(upstream.status) && !await honorRetryAfter(upstream.headers, upstreamController.signal)) {
+          await persistOutcome('failed', 499, provider.name, 'Client disconnected before retry.');
+          return;
+        }
         continue;
       }
       const contentType = upstream.headers.get('content-type') || 'application/json';
@@ -727,6 +914,8 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
 app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response) => {
   const requestStarted = Date.now();
   const requestId = randomUUID();
+  const upstreamController = new AbortController();
+  res.once('close', () => { if (!res.writableEnded) upstreamController.abort(); });
   const requestedModel = req.body?.model;
   const reportAttempts: ReportAttempt[] = [];
   let finalProvider: string | undefined;
@@ -743,6 +932,7 @@ app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response
   const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
     reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
     finalProvider = provider.name;
+    updateProviderHealth(provider, result, detail);
     if (result === 'success') preferredKeys.set(provider.id, provider.keys[keyIndex]);
     record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
   };
@@ -768,12 +958,16 @@ app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response
           Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
           ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
-        }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
+        }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }), signal: upstreamController.signal,
       });
       if (!upstream.ok) {
         await upstream.text(); // Drain the failed response before trying another key/provider.
         finalMessage = `Image provider returned HTTP ${upstream.status}.`;
         recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+        if ([429, 503].includes(upstream.status) && !await honorRetryAfter(upstream.headers, upstreamController.signal)) {
+          await persistOutcome('failed', 499, provider.name, 'Client disconnected before retry.');
+          return;
+        }
         continue;
       }
       const contentType = upstream.headers.get('content-type') || 'application/json';
@@ -812,7 +1006,10 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 const port = Number(process.env.PORT || 8787);
-const host = process.env.HOST || '127.0.0.1';
+const requestedHost = process.env.HOST || '127.0.0.1';
+const isLoopback = /^(localhost|::1|127(?:\.\d{1,3}){3})$/i.test(requestedHost);
+const host = isLoopback || gatewayToken ? requestedHost : '127.0.0.1';
+if (host !== requestedHost) console.error('Refusing a non-loopback bind without MULTI_ROUTER_TOKEN; using 127.0.0.1 instead.');
 await loadStore();
 const server = createServer(app);
 // Disable Node's inbound request, header, socket-idle, and keep-alive deadlines.

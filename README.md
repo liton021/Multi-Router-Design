@@ -12,7 +12,7 @@ npm run build
 npm start
 ```
 
-Open **http://127.0.0.1:8787** on the same device. The production server binds to loopback by default so it is not exposed to your LAN. To explicitly bind to another interface, set `HOST` yourself; do not expose this unauthenticated MVP to the public internet.
+Open **http://127.0.0.1:8787** on the same device. The production server binds to loopback by default. If you deliberately bind to another interface, set both `HOST` and a long random `MULTI_ROUTER_TOKEN`; without a token, a non-loopback bind is automatically forced back to `127.0.0.1`. The token protects dashboard management and `/v1` calls without requiring user accounts. The dashboard asks for it once per browser session; API clients send it as `Authorization: Bearer <token>`.
 
 For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serves the dashboard and proxies API requests to the local Node server.
 
@@ -46,16 +46,20 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"provider-model-id-you-enabled","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-The client-side bearer value is currently ignored; upstream API keys are selected and applied by the gateway. Authentication for clients is a planned hardening step before using this outside a trusted local device. The gateway does not impose request-duration, provider-response, or JSON body-size limits. Provider/network failures can still occur independently, and a stalled request remains open until the client or provider closes it.
+When `MULTI_ROUTER_TOKEN` is configured, provide it as the bearer value; otherwise loopback mode accepts a placeholder and upstream API keys are selected by the gateway. The gateway still imposes no request-duration or JSON body-size limit. A silent provider can leave a request pending indefinitely; disconnecting/cancelling the client now aborts the in-flight upstream request. Provider/network failures can still occur independently.
 
 ## Local data and security
 
-Provider configuration and keys are written to `data/multi-router.json`, which is ignored by Git and created with owner-only file permissions where supported. The JSON file is **not encrypted**; protect the device and its local storage. Activity history stores route metadata and timing, not prompts or responses. Keep the gateway bound to loopback unless you add authentication and network protections.
+Provider configuration and keys are written to `data/multi-router.json`, which is ignored by Git and created with owner-only file permissions where supported. Saves use an atomic replacement and retain the previous valid configuration at `data/multi-router.json.bak`; damaged files are preserved as `.corrupt-*` instead of silently discarded. The JSON file is **not encrypted**; protect the device and its local storage. Activity history stores route metadata and timing, not prompts or responses. Set `MULTI_ROUTER_DATA_DIR` to choose a different local data directory.
 
 ## Current MVP boundaries
 
 - Generic OpenAI-compatible chat-completions upstreams; provider-specific API differences may need adapters.
 - For chat and image-generation calls, the gateway cycles through every configured key/provider route for the same model, then repeats that cycle until a success or 30 failed upstream attempts. Exhaustion returns HTTP 502 with `all_upstreams_failed`; locally invalid requests are rejected without retries.
-- A silent upstream can still leave the current attempt pending indefinitely because the gateway imposes no timeout; the 30-attempt cap advances only after an attempt returns an HTTP failure or a network error. If a streaming chat response fails after bytes have reached the client, the gateway closes that stream rather than replaying partial output from another provider.
+- A silent upstream can still leave the current attempt pending indefinitely because the gateway imposes no timeout; the 30-attempt cap advances only after an attempt returns an HTTP failure or a network error. The client may cancel at any time. Upstream `Retry-After` instructions are honored. If a streaming chat response fails after bytes reach the client, the gateway closes that stream rather than replaying partial output from another provider.
 - No health-based cooldown, load balancing, or per-provider rate accounting yet.
 - Local dashboard and file-backed storage; no hosted accounts or cloud sync.
+- Local reports are append-only JSONL and automatically compact to a recent-history window around 12 MiB after crossing 16 MiB; this keeps disk and report-query costs bounded. The Reports “Lifetime” range covers retained history.
+- The gateway caps concurrent inbound requests at 128 and returns a retryable 503 when saturated. This is a concurrency safeguard only: there is no request-duration, upstream-response, or JSON body-size limit.
+- `/api/status` reports process availability separately from route readiness; provider health is marked unknown until tested or used, then reflects the latest upstream result.
+- `npm test` runs the production build and gateway integration tests covering authentication, default bind safety, config recovery, bounded reports, 30-attempt route/key cycling, cancellation, large JSON requests, delayed upstream responses, and process health.
