@@ -11,6 +11,8 @@ type Provider = {
   modelAlias: string;
   keys: string[];
   selectedModels: string[];
+  chatModels: string[];
+  imageModels: string[];
   availableModels: string[];
   modelsFetchedAt: string | null;
   enabled: boolean;
@@ -30,8 +32,8 @@ type Store = { providers: Provider[]; activity: Activity[] };
 type ModelRoute = { id: string; upstreamModel: string; provider: Provider };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
 type RequestReport = {
-  id: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number;
-  provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[];
+  id: string; at: string; model: string; task: 'chat' | 'image_generation'; result: 'success' | 'failed'; durationMs: number;
+  provider?: string; status?: number; inputTokens?: number; outputTokens?: number; imageCount?: number; error?: string; attempts: ReportAttempt[];
 };
 
 const app = express();
@@ -44,6 +46,13 @@ const reportsPath = path.join(dataDir, 'request-reports.jsonl');
 const emptyStore = (): Store => ({ providers: [], activity: [] });
 let store: Store = emptyStore();
 let writeQueue = Promise.resolve();
+const preferredKeys = new Map<string, string>();
+function orderedKeyIndexes(provider: Provider) {
+  if (!provider.keys.length) return [];
+  const preferred = preferredKeys.get(provider.id);
+  const start = preferred ? Math.max(0, provider.keys.indexOf(preferred)) : 0;
+  return Array.from({ length: provider.keys.length }, (_, offset) => (start + offset) % provider.keys.length);
+}
 
 async function saveStore() {
   writeQueue = writeQueue.then(async () => {
@@ -99,6 +108,8 @@ async function loadStore() {
         keys: Array.isArray(item.keys) ? item.keys : [],
         // Migrate configurations made before provider model selection existed.
         selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
+        chatModels: Array.isArray(item.chatModels) ? item.chatModels : (Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : [])),
+        imageModels: Array.isArray(item.imageModels) ? item.imageModels : [],
         availableModels: Array.isArray(item.availableModels) ? item.availableModels : [],
         modelsFetchedAt: typeof item.modelsFetchedAt === 'string' ? item.modelsFetchedAt : null,
       })) : [],
@@ -117,8 +128,11 @@ function publicProvider(provider: Provider) {
     modelAlias: provider.modelAlias,
     enabled: provider.enabled,
     keyCount: provider.keys.length,
+    preferredKeyIndex: provider.keys.length && preferredKeys.has(provider.id) ? Math.max(0, provider.keys.indexOf(preferredKeys.get(provider.id)!)) : null,
     keyHints: provider.keys.map((key, index) => `Key ${index + 1} ····${key.slice(-4)}`),
     selectedModels: provider.selectedModels,
+    chatModels: provider.chatModels,
+    imageModels: provider.imageModels,
     availableModelCount: provider.availableModels.length,
     modelsFetchedAt: provider.modelsFetchedAt,
     createdAt: provider.createdAt,
@@ -250,7 +264,7 @@ app.post('/api/providers', async (req, res) => {
   const usedAliases = new Set(store.providers.map((item) => item.modelAlias));
   const provider: Provider = {
     id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), modelAlias: uniqueModelAlias(name.trim(), usedAliases), keys: [],
-    selectedModels: [], availableModels: [], modelsFetchedAt: null, enabled: true, createdAt: new Date().toISOString(),
+    selectedModels: [], chatModels: [], imageModels: [], availableModels: [], modelsFetchedAt: null, enabled: true, createdAt: new Date().toISOString(),
   };
   store.providers.push(provider);
   await saveStore();
@@ -271,7 +285,7 @@ app.put('/api/providers/reorder', async (req, res) => {
 app.put('/api/providers/:id', async (req, res) => {
   const provider = providerById(req.params.id);
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
-  const { name, baseUrl, enabled, selectedModels } = req.body ?? {};
+  const { name, baseUrl, enabled, selectedModels, chatModels, imageModels } = req.body ?? {};
   if (name !== undefined && (typeof name !== 'string' || !name.trim())) return res.status(400).json({ error: 'Provider name cannot be empty.' });
   if (baseUrl !== undefined) {
     if (typeof baseUrl !== 'string' || !baseUrl.trim()) return res.status(400).json({ error: 'Base URL cannot be empty.' });
@@ -286,15 +300,34 @@ app.put('/api/providers/:id', async (req, res) => {
   if (selectedModels !== undefined && selectedModels.some((model: string) => !provider.availableModels.includes(model))) {
     return res.status(400).json({ error: 'Select models from the provider’s discovered catalog.' });
   }
+  if (chatModels !== undefined && (!Array.isArray(chatModels) || chatModels.some((model: unknown) => typeof model !== 'string'))) {
+    return res.status(400).json({ error: 'Chat models must be a list of model IDs.' });
+  }
+  if (imageModels !== undefined && (!Array.isArray(imageModels) || imageModels.some((model: unknown) => typeof model !== 'string'))) {
+    return res.status(400).json({ error: 'Image generation models must be a list of model IDs.' });
+  }
+  const resultingSelection = new Set<string>(selectedModels !== undefined ? selectedModels : provider.selectedModels);
+  if (chatModels !== undefined && chatModels.some((model: string) => !provider.availableModels.includes(model) || !resultingSelection.has(model))) {
+    return res.status(400).json({ error: 'Only selected catalog models can be enabled for chat.' });
+  }
+  if (imageModels !== undefined && imageModels.some((model: string) => !provider.availableModels.includes(model) || !resultingSelection.has(model))) {
+    return res.status(400).json({ error: 'Only selected catalog models can be marked for image generation.' });
+  }
   if (name !== undefined) provider.name = name.trim();
   if (baseUrl !== undefined && cleanBaseUrl(baseUrl) !== provider.baseUrl) {
     provider.baseUrl = cleanBaseUrl(baseUrl);
     provider.availableModels = [];
     provider.modelsFetchedAt = null;
     provider.selectedModels = [];
+    provider.chatModels = [];
+    provider.imageModels = [];
   }
   if (typeof enabled === 'boolean') provider.enabled = enabled;
   if (selectedModels !== undefined) provider.selectedModels = [...new Set(selectedModels as string[])];
+  if (chatModels !== undefined) provider.chatModels = [...new Set(chatModels as string[])];
+  else if (selectedModels !== undefined) provider.chatModels = [...provider.selectedModels];
+  if (imageModels !== undefined) provider.imageModels = [...new Set(imageModels as string[])];
+  else if (selectedModels !== undefined) provider.imageModels = provider.imageModels.filter((model) => provider.selectedModels.includes(model));
   await saveStore();
   res.json({ provider: publicProvider(provider) });
 });
@@ -303,6 +336,7 @@ app.delete('/api/providers/:id', async (req, res) => {
   const before = store.providers.length;
   store.providers = store.providers.filter((item) => item.id !== req.params.id);
   if (store.providers.length === before) return res.status(404).json({ error: 'Provider not found.' });
+  preferredKeys.delete(req.params.id);
   await saveStore();
   res.status(204).end();
 });
@@ -423,7 +457,10 @@ app.get('/api/reports', async (req, res) => {
   try {
     const raw = await readFile(reportsPath, 'utf8').catch(() => '');
     const all = raw.split('\n').filter(Boolean).flatMap((line) => {
-      try { return [JSON.parse(line) as RequestReport]; } catch { return []; }
+      try {
+        const parsed = JSON.parse(line) as RequestReport;
+        return [{ ...parsed, task: parsed.task === 'image_generation' ? 'image_generation' : 'chat' }];
+      } catch { return []; }
     });
     const now = Date.now();
     const windows: Record<string, number> = { day: 24 * 60 * 60_000, week: 7 * 24 * 60 * 60_000, month: 30 * 24 * 60 * 60_000 };
@@ -467,7 +504,7 @@ app.get('/api/reports', async (req, res) => {
       totalDuration += Number.isFinite(item.durationMs) ? item.durationMs : 0;
       const input = Number.isFinite(item.inputTokens) ? item.inputTokens! : 0;
       const output = Number.isFinite(item.outputTokens) ? item.outputTokens! : 0;
-      if (item.inputTokens !== undefined || item.outputTokens !== undefined) usageRecords += 1;
+      if (item.task !== 'image_generation' && (item.inputTokens !== undefined || item.outputTokens !== undefined)) usageRecords += 1;
       inputTokens += input; outputTokens += output;
       const date = new Date(item.at);
       const key = period === 'day' ? String(Math.floor(date.getTime() / 3_600_000) * 3_600_000)
@@ -486,7 +523,7 @@ app.get('/api/reports', async (req, res) => {
       modelRow.requests += 1; modelRow.successes += item.result === 'success' ? 1 : 0; modelRow.failures += item.result === 'failed' ? 1 : 0; modelRow.inputTokens += input; modelRow.outputTokens += output; models.set(modelName, modelRow);
     }
     res.json({
-      period, summary: { requests: filtered.length, successes, failures, inputTokens, outputTokens, usageRecords, unknownUsageRecords: filtered.length - usageRecords, averageDurationMs: filtered.length ? Math.round(totalDuration / filtered.length) : 0 },
+      period, summary: { requests: filtered.length, imageRequests: filtered.filter((item) => item.task === 'image_generation').length, successes, failures, inputTokens, outputTokens, usageRecords, unknownUsageRecords: filtered.filter((item) => item.task !== 'image_generation').length - usageRecords, averageDurationMs: filtered.length ? Math.round(totalDuration / filtered.length) : 0 },
       series: [...bucketMap.values()], providers: [...providers.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
       models: [...models.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
       records, offset, limit, hasMore: offset + records.length < newestFirst.length, total: newestFirst.length,
@@ -497,19 +534,19 @@ app.get('/api/reports', async (req, res) => {
 });
 
 app.get('/v1/models', (_req, res) => {
-  const routes = getModelRoutes();
-  const counts = new Map<string, number>();
-  for (const route of routes) counts.set(route.id, (counts.get(route.id) ?? 0) + 1);
-  const seen = new Set<string>();
-  const data = routes.filter((route) => {
-    if (seen.has(route.id)) return false;
-    seen.add(route.id);
-    return true;
-  }).map((route) => {
-    const pooled = (counts.get(route.id) ?? 0) > 1;
+  const groups = new Map<string, ModelRoute[]>();
+  for (const route of getModelRoutes()) groups.set(route.id, [...(groups.get(route.id) ?? []), route]);
+  const data = [...groups].map(([id, routes]) => {
+    const pooled = routes.length > 1;
+    const route = routes[0];
+    const capabilities = [...new Set(routes.flatMap((item) => [
+      ...(item.provider.chatModels.includes(item.upstreamModel) ? ['chat'] : []),
+      ...(item.provider.imageModels.includes(item.upstreamModel) ? ['image_generation'] : []),
+    ]))];
     return {
-      id: route.id, object: 'model', created: 0,
+      id, object: 'model', created: 0,
       owned_by: pooled ? 'multi-router' : route.provider.modelAlias,
+      capabilities,
       ...(pooled ? {} : { provider: route.provider.name, upstream_id: route.upstreamModel }),
     };
   });
@@ -526,7 +563,7 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   let finalProvider: string | undefined;
   const persistOutcome = async (result: 'success' | 'failed', status: number, provider?: string, error?: string) => {
     const report: RequestReport = {
-      id: requestId, at: new Date().toISOString(), model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)',
+      id: requestId, at: new Date().toISOString(), model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', task: 'chat',
       result, status, durationMs: Date.now() - requestStarted,
       ...(provider ? { provider } : {}), ...(inputTokens !== undefined ? { inputTokens } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}), ...(error ? { error: error.slice(0, 240) } : {}),
@@ -537,13 +574,14 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
     reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
     finalProvider = provider.name;
+    if (result === 'success') preferredKeys.set(provider.id, provider.keys[keyIndex]);
     record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
   };
   if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
     await persistOutcome('failed', 400, undefined, 'A model is required.');
     return res.status(400).json({ error: { message: 'A model is required.', type: 'invalid_request_error' } });
   }
-  const candidates = getModelRoutes().filter((route) => route.id === requestedModel);
+  const candidates = getModelRoutes().filter((route) => route.id === requestedModel && route.provider.chatModels.includes(route.upstreamModel));
   if (!candidates.length) {
     const message = `No active route is configured for model "${requestedModel}".`;
     await persistOutcome('failed', 404, undefined, message);
@@ -553,7 +591,7 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   let finalMessage = 'All configured routes failed.';
   for (const route of candidates) {
     const provider = route.provider;
-    for (let index = 0; index < provider.keys.length; index += 1) {
+    for (const index of orderedKeyIndexes(provider)) {
       const key = provider.keys[index];
       const attemptStarted = Date.now();
       try {
@@ -649,6 +687,82 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
           res.destroy();
           return;
         }
+      }
+    }
+  }
+  await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
+  return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
+});
+
+
+app.post('/v1/images/generations', async (req: Request, res: Response) => {
+  const requestStarted = Date.now();
+  const requestId = randomUUID();
+  const requestedModel = req.body?.model;
+  const reportAttempts: ReportAttempt[] = [];
+  let finalProvider: string | undefined;
+  let imageCount: number | undefined;
+  const persistOutcome = async (result: 'success' | 'failed', status: number, provider?: string, error?: string) => {
+    const report: RequestReport = {
+      id: requestId, at: new Date().toISOString(), model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)',
+      task: 'image_generation', result, status, durationMs: Date.now() - requestStarted,
+      ...(provider ? { provider } : {}), ...(imageCount !== undefined ? { imageCount } : {}),
+      ...(error ? { error: error.slice(0, 240) } : {}), attempts: [...reportAttempts],
+    };
+    try { await saveReport(report); } catch { console.error('Could not append a local request report.'); }
+  };
+  const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
+    reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
+    finalProvider = provider.name;
+    if (result === 'success') preferredKeys.set(provider.id, provider.keys[keyIndex]);
+    record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
+  };
+  if (typeof requestedModel !== 'string' || !requestedModel.trim() || typeof req.body?.prompt !== 'string' || !req.body.prompt.trim()) {
+    await persistOutcome('failed', 400, undefined, 'A model and prompt are required.');
+    return res.status(400).json({ error: { message: 'A model and prompt are required.', type: 'invalid_request_error' } });
+  }
+  const candidates = getModelRoutes().filter((route) => route.id === requestedModel && route.provider.imageModels.includes(route.upstreamModel));
+  if (!candidates.length) {
+    const message = `No image-generation route is enabled for model "${requestedModel}". Mark a selected provider model for image generation first.`;
+    await persistOutcome('failed', 404, undefined, message);
+    return res.status(404).json({ error: { message, type: 'model_not_found' } });
+  }
+  let finalStatus = 502;
+  let finalMessage = 'All image-generation routes failed.';
+  for (const route of candidates) {
+    const provider = route.provider;
+    for (const index of orderedKeyIndexes(provider)) {
+      const attemptStarted = Date.now();
+      try {
+        const upstream = await fetch(endpoint(provider.baseUrl, 'images/generations'), {
+          method: 'POST', headers: {
+            Authorization: `Bearer ${provider.keys[index]}`,
+            'Content-Type': 'application/json',
+            ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
+          }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }), signal: AbortSignal.timeout(120000),
+        });
+        if (!upstream.ok) {
+          finalStatus = upstream.status;
+          const body = await upstream.text();
+          finalMessage = `Image provider returned HTTP ${upstream.status}.`;
+          recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+          if (isRetryable(upstream.status)) continue;
+          await persistOutcome('failed', upstream.status, provider.name, finalMessage);
+          return res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(body);
+        }
+        const contentType = upstream.headers.get('content-type') || 'application/json';
+        const body = await upstream.text();
+        let parsed: any;
+        try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+        if (Array.isArray(parsed?.data)) imageCount = parsed.data.length;
+        recordAttempt(provider, index, 'success', 'Image generation completed', Date.now() - attemptStarted);
+        await persistOutcome('success', upstream.status, finalProvider);
+        if (parsed !== undefined) return res.status(upstream.status).json(parsed);
+        return res.status(upstream.status).type(contentType).send(body);
+      } catch (error) {
+        finalStatus = 502;
+        finalMessage = networkFailure(error);
+        recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
       }
     }
   }

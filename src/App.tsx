@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BarChart3, Boxes, Check, CheckCircle2,
   ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
-  Gauge, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
+  Gauge, Image as ImageIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal,
   Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 
 type Provider = {
   id: string; name: string; baseUrl: string; modelAlias: string; enabled: boolean;
-  keyCount: number; keyHints: string[]; selectedModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
+  keyCount: number; keyHints: string[]; preferredKeyIndex: number | null; selectedModels: string[]; chatModels: string[]; imageModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
 };
 type Activity = {
   id: string; requestId: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
@@ -17,29 +17,30 @@ type Activity = {
 type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
 type Status = { ok: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
-type RequestReport = { id: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
+type RequestReport = { id: string; at: string; model: string; task?: 'chat' | 'image_generation'; imageCount?: number; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
 type ReportPeriod = 'day' | 'week' | 'month' | 'lifetime';
 type ReportData = {
-  period: ReportPeriod; summary: { requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number; usageRecords: number; unknownUsageRecords: number; averageDurationMs: number };
+  period: ReportPeriod; summary: { requests: number; imageRequests: number; successes: number; failures: number; inputTokens: number; outputTokens: number; usageRecords: number; unknownUsageRecords: number; averageDurationMs: number };
   series: Array<{ key: string; label: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
   providers: Array<{ provider: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
   models: Array<{ model: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
   records: RequestReport[]; offset: number; limit: number; hasMore: boolean; total: number;
 };
-type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Reports' | 'Chat' | 'Activity';
+type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Reports' | 'Chat' | 'Images' | 'Activity';
 type Draft = { id?: string; name: string; baseUrl: string };
 
 const pagePaths: Record<Exclude<Page, 'API key detail' | 'Model detail'>, string> = {
-  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
+  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Images: '/images', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
 };
 const navItems: { label: Exclude<Page, 'API key detail' | 'Model detail'>; icon: typeof LayoutDashboard }[] = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Providers', icon: Route },
   { label: 'API keys', icon: KeyRound }, { label: 'Models', icon: Boxes },
-  { label: 'Chat', icon: MessageSquareText }, { label: 'Reports', icon: BarChart3 },
+  { label: 'Chat', icon: MessageSquareText }, { label: 'Images', icon: ImageIcon }, { label: 'Reports', icon: BarChart3 },
   { label: 'API access', icon: Code2 }, { label: 'Activity', icon: ActivityIcon },
 ];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
-const MODEL_ROW_HEIGHT = 62;
+const MODEL_ROW_HEIGHT_DESKTOP = 62;
+const MODEL_ROW_HEIGHT_MOBILE = 100;
 type ModelFilter = 'all' | 'selected' | 'unselected';
 
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
@@ -137,6 +138,7 @@ export default function App() {
     : pathname === '/api-access' ? 'API access'
     : pathname === '/reports' ? 'Reports'
     : pathname === '/chat' ? 'Chat'
+    : pathname === '/images' ? 'Images'
     : pathname === '/activity' ? 'Activity'
     : pathname === '/' ? 'Overview' : 'Overview';
   const filteredProviders = useMemo(() => providers.filter((provider) => `${provider.name} ${provider.baseUrl} ${provider.selectedModels.join(' ')}`.toLowerCase().includes(search.toLowerCase())), [providers, search]);
@@ -234,6 +236,7 @@ export default function App() {
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
         {page === 'Chat' && <ChatPage />}
+        {page === 'Images' && <ImagesPage navigate={navigate} />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
     </main>
@@ -353,7 +356,7 @@ function ApiKeysDetail({ provider, onBack, onUpdate, onToast, onTest, onEdit, on
     <button className="back-link" onClick={onBack}><ArrowLeft size={15} /> Back to API key providers</button>
     <PageHeading eyebrow="PROVIDER CREDENTIALS" title={provider.name} subtitle={provider.baseUrl} action={<div className="detail-heading-actions"><button className="button button-secondary" onClick={onTest}><Zap size={15} /> Test route</button><button className="button button-primary" onClick={onEdit}><Settings2 size={15} /> Provider settings</button></div>} />
     <section className="panel api-keys-detail-panel"><div className="api-keys-heading"><div className="endpoint-icon"><KeyRound size={18} /></div><div><h2>Keys for {provider.name}</h2><p>Add as many keys as you need. The gateway tries them in order when a request fails.</p></div><span className="key-count-pill">{provider.keyCount} saved</span></div>
-      {provider.keyHints.length ? <div className="saved-key-list keys-detail-list">{provider.keyHints.map((hint, index) => <div className="saved-key-row key-managed-row" key={`${provider.id}-${index}`}><div className="key-row-icon"><KeyRound size={14} /></div><span className="key-slot-label">{hint}</span><small className="key-order-label">Try #{index + 1}</small>{keyResults[index] && <span className={`key-test-result ${keyResults[index].ok ? 'test-ok' : 'test-failed'}`} title={keyResults[index].message}>{keyResults[index].ok ? 'Working' : 'Failed'} · {keyResults[index].durationMs}ms</span>}<div className="key-row-actions"><button className="key-test-button" disabled={testingKey === index} onClick={() => void testKey(index)}>{testingKey === index ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{testingKey === index ? 'Testing' : 'Test'}</button><button className="icon-button" aria-label={`Move ${hint} earlier`} disabled={index === 0} onClick={() => void moveKey(index, -1)}><ArrowUp size={15} /></button><button className="icon-button" aria-label={`Move ${hint} later`} disabled={index === provider.keyCount - 1} onClick={() => void moveKey(index, 1)}><ArrowDown size={15} /></button><button className="icon-button danger-hover" aria-label={`Remove ${hint}`} onClick={() => void removeKey(index)}><Trash2 size={14} /></button></div></div>)}</div> : <div className="no-keys-note keys-empty-note"><LockKeyhole size={15} /><span>No API keys saved for this provider yet. Add one below to load its available models.</span></div>}
+      {provider.keyHints.length ? <div className="saved-key-list keys-detail-list">{provider.keyHints.map((hint, index) => <div className="saved-key-row key-managed-row" key={`${provider.id}-${index}`}><div className="key-row-icon"><KeyRound size={14} /></div><span className="key-slot-label">{hint}</span><small className="key-order-label">{index === (provider.preferredKeyIndex ?? 0) ? provider.preferredKeyIndex === null ? 'Start · configured' : 'Start · last success' : `Next #${((index - (provider.preferredKeyIndex ?? 0) + provider.keyCount) % provider.keyCount) + 1}`}</small>{keyResults[index] && <span className={`key-test-result ${keyResults[index].ok ? 'test-ok' : 'test-failed'}`} title={keyResults[index].message}>{keyResults[index].ok ? 'Working' : 'Failed'} · {keyResults[index].durationMs}ms</span>}<div className="key-row-actions"><button className="key-test-button" disabled={testingKey === index} onClick={() => void testKey(index)}>{testingKey === index ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{testingKey === index ? 'Testing' : 'Test'}</button><button className="icon-button" aria-label={`Move ${hint} earlier`} disabled={index === 0} onClick={() => void moveKey(index, -1)}><ArrowUp size={15} /></button><button className="icon-button" aria-label={`Move ${hint} later`} disabled={index === provider.keyCount - 1} onClick={() => void moveKey(index, 1)}><ArrowDown size={15} /></button><button className="icon-button danger-hover" aria-label={`Remove ${hint}`} onClick={() => void removeKey(index)}><Trash2 size={14} /></button></div></div>)}</div> : <div className="no-keys-note keys-empty-note"><LockKeyhole size={15} /><span>No API keys saved for this provider yet. Add one below to load its available models.</span></div>}
       <form className="add-key-form api-keys-add-form" onSubmit={addKeys}><label className="field-label">Add API keys <span>Paste one or more keys, one per line or comma-separated.</span><textarea rows={4} value={keysInput} onChange={(event) => setKeysInput(event.target.value)} placeholder={'sk-…\nsk-…'} /></label><div className="keys-form-footer"><span><LockKeyhole size={13} /> Stored locally. Keys are never shown again after saving.</span><button className="button button-primary" disabled={saving}>{saving ? <LoaderCircle size={15} className="spin" /> : <Plus size={15} />}{saving ? 'Saving…' : 'Save keys'}</button></div></form>
       {provider.keyCount > 0 && <div className="keys-next-step"><span>Keys are ready. Choose which models to expose.</span><button className="text-button" onClick={onBrowseModels}>Go to model selection <ArrowRight size={14} /></button></div>}
     </section>
@@ -366,21 +369,24 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
 }) {
   const [models, setModels] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>(provider.selectedModels);
+  const [chatModels, setChatModels] = useState<string[]>(provider.chatModels);
+  const [imageModels, setImageModels] = useState<string[]>(provider.imageModels);
   const [modelSearch, setModelSearch] = useState('');
   const [modelFilter, setModelFilter] = useState<ModelFilter>('all');
   const [listScrollTop, setListScrollTop] = useState(0);
   const [listViewportHeight, setListViewportHeight] = useState(400);
+  const [modelRowHeight, setModelRowHeight] = useState(window.innerWidth <= 680 ? MODEL_ROW_HEIGHT_MOBILE : MODEL_ROW_HEIGHT_DESKTOP);
   const modelListRef = useRef<HTMLDivElement>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [savingModels, setSavingModels] = useState(false);
   const [modelError, setModelError] = useState('');
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
-  const dirty = selected.length !== provider.selectedModels.length || selected.some((model) => !provider.selectedModels.includes(model));
+  const dirty = selected.length !== provider.selectedModels.length || selected.some((model) => !provider.selectedModels.includes(model)) || chatModels.length !== provider.chatModels.length || chatModels.some((model) => !provider.chatModels.includes(model)) || imageModels.length !== provider.imageModels.length || imageModels.some((model) => !provider.imageModels.includes(model));
   const matchingModels = models.filter((model) => model.toLowerCase().includes(modelSearch.toLowerCase()));
   const visibleModels = matchingModels.filter((model) => modelFilter === 'all' || (modelFilter === 'selected' ? selected.includes(model) : !selected.includes(model)));
   const selectedVisible = visibleModels.filter((model) => selected.includes(model)).length;
-  const startIndex = Math.max(0, Math.floor(listScrollTop / MODEL_ROW_HEIGHT) - 4);
-  const endIndex = Math.min(visibleModels.length, Math.ceil((listScrollTop + listViewportHeight) / MODEL_ROW_HEIGHT) + 4);
+  const startIndex = Math.max(0, Math.floor(listScrollTop / modelRowHeight) - 4);
+  const endIndex = Math.min(visibleModels.length, Math.ceil((listScrollTop + listViewportHeight) / modelRowHeight) + 4);
   const renderedModels = visibleModels.slice(startIndex, endIndex);
 
   const loadModels = useCallback(async (force = false) => {
@@ -391,11 +397,18 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
       setModels(result.models); setFetchedAt(result.fetchedAt);
       const stillAvailable = provider.selectedModels.filter((model) => result.models.includes(model));
       setSelected((current) => current.length ? current.filter((model) => result.models.includes(model)) : stillAvailable);
+      setChatModels((current) => current.filter((model) => result.models.includes(model)));
+      setImageModels((current) => current.filter((model) => result.models.includes(model)));
     } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load models.'); }
     finally { setLoadingModels(false); }
   }, [provider.id, provider.keyCount, provider.baseUrl, provider.selectedModels]);
-  useEffect(() => { setSelected(provider.selectedModels); setModels([]); setModelError(''); setFetchedAt(null); }, [provider.id]);
+  useEffect(() => { setSelected(provider.selectedModels); setChatModels(provider.chatModels); setImageModels(provider.imageModels); setModels([]); setModelError(''); setFetchedAt(null); }, [provider.id]);
   useEffect(() => { if (provider.keyCount) void loadModels(); }, [provider.id, provider.keyCount, provider.baseUrl]);
+  useEffect(() => {
+    const updateRowHeight = () => setModelRowHeight(window.innerWidth <= 680 ? MODEL_ROW_HEIGHT_MOBILE : MODEL_ROW_HEIGHT_DESKTOP);
+    window.addEventListener('resize', updateRowHeight);
+    return () => window.removeEventListener('resize', updateRowHeight);
+  }, []);
   useEffect(() => {
     setListScrollTop(0); modelListRef.current?.scrollTo({ top: 0 });
   }, [modelSearch, modelFilter]);
@@ -412,19 +425,36 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   async function saveSelection() {
     setSavingModels(true);
     try {
-      const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}`, { method: 'PUT', body: JSON.stringify({ selectedModels: selected }) });
-      onUpdate(result.provider); onToast(`${selected.length} model${selected.length === 1 ? '' : 's'} enabled in the unified API`);
+      const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}`, { method: 'PUT', body: JSON.stringify({ selectedModels: selected, chatModels: chatModels.filter((model) => selected.includes(model)), imageModels: imageModels.filter((model) => selected.includes(model)) }) });
+      onUpdate(result.provider); onToast(`Saved ${selected.length} models · ${chatModels.filter((model) => selected.includes(model)).length} chat · ${imageModels.filter((model) => selected.includes(model)).length} image routes`);
     } catch (cause) { onToast(cause instanceof Error ? cause.message : 'Could not save model selection'); }
     finally { setSavingModels(false); }
   }
-  function toggleModel(model: string) { setSelected((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model]); }
+  function toggleModel(model: string) {
+    if (selected.includes(model)) {
+      setSelected((current) => current.filter((item) => item !== model));
+      setChatModels((current) => current.filter((item) => item !== model));
+      setImageModels((current) => current.filter((item) => item !== model));
+    } else {
+      setSelected((current) => [...current, model]);
+      setChatModels((current) => [...new Set([...current, model])]);
+    }
+  }
+  function toggleChatModel(model: string) { setChatModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model]); }
+  function toggleImageModel(model: string) { setImageModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model]); }
   async function copyModelId(model: string, label: string) {
     try { await navigator.clipboard.writeText(model); onToast(`${label} copied`); }
     catch { onToast('Clipboard access is unavailable in this browser'); }
   }
   function toggleVisible() {
-    if (selectedVisible === visibleModels.length) setSelected((current) => current.filter((model) => !visibleModels.includes(model)));
-    else setSelected((current) => [...new Set([...current, ...visibleModels])]);
+    if (selectedVisible === visibleModels.length) {
+      setSelected((current) => current.filter((model) => !visibleModels.includes(model)));
+      setChatModels((current) => current.filter((model) => !visibleModels.includes(model)));
+      setImageModels((current) => current.filter((model) => !visibleModels.includes(model)));
+    } else {
+      setSelected((current) => [...new Set([...current, ...visibleModels])]);
+      setChatModels((current) => [...new Set([...current, ...visibleModels])]);
+    }
   }
 
   return <>
@@ -432,7 +462,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
     <PageHeading eyebrow="PROVIDER MODEL ACCESS" title={provider.name} subtitle={`${provider.baseUrl} · Gateway namespace ${provider.modelAlias}`} action={<button className="button button-primary" onClick={onEdit}><Settings2 size={15} /> Provider settings</button>} />
     {!provider.keyCount && <div className="notice notice-models"><KeyRound size={16} /><span>Add API keys on the separate API keys page before loading models.</span><button onClick={onManageKeys}>Manage keys</button></div>}
     <section className="panel model-manager-panel model-manager-full">
-      <div className="detail-panel-heading"><div className="panel-heading"><div><h2>Available models</h2><p>Only checked model IDs will be visible through <code>/v1/models</code>.</p></div><button className="button button-secondary refresh-models" onClick={() => void loadModels(true)} disabled={loadingModels || !provider.keyCount}>{loadingModels ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}{loadingModels ? 'Loading…' : models.length ? 'Refresh catalog' : 'Load models'}</button></div></div>
+      <div className="detail-panel-heading"><div className="panel-heading"><div><h2>Available models</h2><p>Select models for <code>/v1/models</code>, then enable Chat and/or Image capability for the matching endpoints.</p></div><button className="button button-secondary refresh-models" onClick={() => void loadModels(true)} disabled={loadingModels || !provider.keyCount}>{loadingModels ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}{loadingModels ? 'Loading…' : models.length ? 'Refresh catalog' : 'Load models'}</button></div></div>
       <div className="models-filter-row"><div className="search-wrap"><Search size={15} /><input aria-label="Search model IDs" placeholder="Search model IDs…" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} /></div><span className="model-selected-count"><b>{selected.length}</b> selected</span></div>
       {fetchedAt && <div className="catalog-cache-note"><CheckCircle2 size={13} /> Catalog refreshed {new Date(fetchedAt).toLocaleString()}</div>}
       {modelError && <div className="model-error"><TriangleAlert size={15} /><span>{modelError}</span></div>}
@@ -440,14 +470,15 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
         <div className="model-filter-tabs" role="group" aria-label="Filter models"><button className={modelFilter === 'all' ? 'filter-active' : ''} onClick={() => setModelFilter('all')}>All <b>{matchingModels.length}</b></button><button className={modelFilter === 'selected' ? 'filter-active' : ''} onClick={() => setModelFilter('selected')}>Selected <b>{matchingModels.filter((model) => selected.includes(model)).length}</b></button><button className={modelFilter === 'unselected' ? 'filter-active' : ''} onClick={() => setModelFilter('unselected')}>Hidden <b>{matchingModels.filter((model) => !selected.includes(model)).length}</b></button></div>
         <div className="model-list-top"><label className="select-all"><input type="checkbox" checked={visibleModels.length > 0 && selectedVisible === visibleModels.length} onChange={toggleVisible} />Select all {visibleModels.length} filtered</label><span>{models.length} available</span></div>
         <div className="model-checkbox-list" ref={modelListRef} onScroll={(event) => setListScrollTop(event.currentTarget.scrollTop)}>
-          <div className="virtual-spacer" style={{ height: startIndex * MODEL_ROW_HEIGHT }} />
+          <div className="virtual-spacer" style={{ height: startIndex * modelRowHeight }} />
           {renderedModels.map((model, index) => { const modelIndex = startIndex + index; const modelInputId = `model-${provider.id}-${modelIndex}`; const gatewayId = exposedModelId(model, provider, allProviders, selected); return <div className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}>
             <input id={modelInputId} type="checkbox" checked={selected.includes(model)} onChange={() => toggleModel(model)} />
             <label htmlFor={modelInputId} className="model-checkbox-select"><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong title={model}>{modelLeaf(model)}</strong><small title={`Gateway ID: ${gatewayId} · Upstream ID: ${model}`}>{selected.includes(model) ? `Gateway ID: ${gatewayId} · Upstream: ${model}` : 'Hidden from unified API'}</small></span></label>
             <div className="model-copy-actions"><button className="copy-model-button" title={`Copy gateway model ID ${gatewayId}`} aria-label={`Copy gateway model ID ${gatewayId}`} onClick={() => void copyModelId(gatewayId, 'Gateway model ID')}><Copy size={15} /></button>{gatewayId !== model && <button className="copy-model-button copy-upstream-button" title={`Copy upstream model ID ${model}`} aria-label={`Copy upstream model ID ${model}`} onClick={() => void copyModelId(model, 'Upstream model ID')}><Code2 size={15} /></button>}</div>
+            {selected.includes(model) && <><label className="model-capability-toggle chat-capability-toggle" title="Allow this model on /v1/chat/completions"><input type="checkbox" checked={chatModels.includes(model)} onChange={() => toggleChatModel(model)} /><MessageSquareText size={14} /><span>Chat</span></label><label className="model-capability-toggle" title="Allow this model on /v1/images/generations"><input type="checkbox" checked={imageModels.includes(model)} onChange={() => toggleImageModel(model)} /><ImageIcon size={14} /><span>Image</span></label></>}
             <span className={`model-access-badge ${selected.includes(model) ? 'is-included' : ''}`}>{selected.includes(model) ? 'Included' : 'Hidden'}</span>
           </div>; })}
-          <div className="virtual-spacer" style={{ height: Math.max(0, (visibleModels.length - endIndex) * MODEL_ROW_HEIGHT) }} />
+          <div className="virtual-spacer" style={{ height: Math.max(0, (visibleModels.length - endIndex) * modelRowHeight) }} />
           {!visibleModels.length && <div className="no-search-results">No model IDs match these filters.</div>}
         </div>
         <div className="model-savebar"><span>{dirty ? 'Unsaved model selection changes' : 'Model selection is up to date'}</span><button className="button button-primary" onClick={() => void saveSelection()} disabled={!dirty || savingModels}>{savingModels ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{savingModels ? 'Saving…' : 'Save selection'}</button></div>
@@ -498,6 +529,7 @@ function ReportsPage() {
         <ReportStat icon={CheckCircle2} label="Successful" value={formatTokens(summary?.successes)} note={summary?.requests ? `${Math.round((summary.successes / summary.requests) * 100)}% success rate` : 'No calls in this range'} tone="green" />
         <ReportStat icon={Boxes} label="Input tokens" value={formatTokens(summary?.inputTokens)} note={`${formatTokens(summary?.usageRecords)} calls reported usage`} tone="blue" />
         <ReportStat icon={MessageSquareText} label="Output tokens" value={formatTokens(summary?.outputTokens)} note={`${formatTokens(summary?.unknownUsageRecords)} calls had no usage data`} tone="amber" />
+        <ReportStat icon={ImageIcon} label="Image calls" value={formatTokens(summary?.imageRequests)} note="Image generation requests" tone="blue" />
         <ReportStat icon={Clock3} label="Avg. duration" value={`${formatTokens(summary?.averageDurationMs)} ms`} note="Includes upstream retries" tone="slate" />
       </div>
       <div className="report-chart-grid">
@@ -532,13 +564,13 @@ function ReportBreakdown({title,empty,rows}:{title:string;empty:string;rows:Brea
   return <section className="panel report-breakdown"><div className="report-section-heading"><div><h2>{title}</h2><p>Most active in selected range</p></div></div>{rows.length?<div className="breakdown-list">{rows.map((row)=><div className="breakdown-row" key={row.name}><div><strong title={row.name}>{row.name}</strong><span>{row.successes} ok · {row.failures} failed</span></div><b>{row.requests} req</b><small>{formatTokens(row.inputTokens)} in / {formatTokens(row.outputTokens)} out</small></div>)}</div>:<div className="breakdown-empty">{empty}</div>}</section>;
 }
 function ReportRecordRow({record}:{record:RequestReport}) {
-  return <details className="report-record"><summary><span className={`report-result ${record.result}`}>{record.result}</span><span className="report-record-model" title={record.model}>{record.model}</span><span className="report-record-provider">{record.provider ?? 'No route'}</span><span className="report-record-tokens">{formatTokens(record.inputTokens)} in · {formatTokens(record.outputTokens)} out</span><span className="report-record-time">{new Date(record.at).toLocaleString()}</span><span className="report-record-duration">{record.durationMs} ms</span></summary><div className="report-record-details">{record.error&&<p className="report-error-text">{record.error}{record.status?` · HTTP ${record.status}`:''}</p>}{record.attempts.length?<div className="report-attempts">{record.attempts.map((attempt,index)=><div key={`${record.id}-${index}`}><span className={`report-result ${attempt.result}`}>{attempt.result}</span><strong>{attempt.provider}</strong><span>Key slot {attempt.keyIndex} · {attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div>:<p>No upstream route attempt (invalid model or missing route).</p>}<small>Request ID: {record.id}</small></div></details>;
+  return <details className="report-record"><summary><span className={`report-result ${record.result}`}>{record.result}</span><span className="report-record-model" title={record.model}>{record.model}</span><span className="report-record-task">{record.task==='image_generation'?'Image':'Chat'}</span><span className="report-record-provider">{record.provider ?? 'No route'}</span><span className="report-record-tokens">{record.task==='image_generation'?`${record.imageCount??'—'} image${record.imageCount===1?'':'s'}`:`${formatTokens(record.inputTokens)} in · ${formatTokens(record.outputTokens)} out`}</span><span className="report-record-time">{new Date(record.at).toLocaleString()}</span><span className="report-record-duration">{record.durationMs} ms</span></summary><div className="report-record-details">{record.error&&<p className="report-error-text">{record.error}{record.status?` · HTTP ${record.status}`:''}</p>}{record.attempts.length?<div className="report-attempts">{record.attempts.map((attempt,index)=><div key={`${record.id}-${index}`}><span className={`report-result ${attempt.result}`}>{attempt.result}</span><strong>{attempt.provider}</strong><span>Key slot {attempt.keyIndex} · {attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div>:<p>No upstream route attempt (invalid model or missing route).</p>}<small>Request ID: {record.id}</small></div></details>;
 }
-type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string};
+type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string;capabilities?:string[]};
 type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
 function ChatPage() {
   const [models,setModels]=useState<ChatModel[]>([]);const [model,setModel]=useState('');const [messages,setMessages]=useState<ChatLine[]>([]);const [input,setInput]=useState('');const [loadingModels,setLoadingModels]=useState(true);const [sending,setSending]=useState(false);const [error,setError]=useState('');const [modelError,setModelError]=useState('');const endRef=useRef<HTMLDivElement>(null);
-  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');setModels(result.data);setModel((current)=>result.data.some((item)=>item.id===current)?current:result.data[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load gateway models.');}finally{setLoadingModels(false);}},[]);
+  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');const available=result.data.filter((item)=>item.capabilities?.includes('chat'));setModels(available);setModel((current)=>available.some((item)=>item.id===current)?current:available[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load gateway models.');}finally{setLoadingModels(false);}},[]);
   useEffect(()=>{void loadModels();},[loadModels]);
   useEffect(()=>{endRef.current?.scrollIntoView({behavior:'smooth',block:'end'});},[messages,sending]);
   async function sendMessage(event?:React.FormEvent){event?.preventDefault();const prompt=input.trim();if(!prompt||!model||sending)return;const userLine:ChatLine={id:crypto.randomUUID(),role:'user',content:prompt};const history=[...messages,userLine];setMessages(history);setInput('');setError('');setSending(true);try{const response=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,messages:history.map(({role,content})=>({role,content})),stream:false})});const payload=await response.json().catch(()=>({}));if(!response.ok)throw new Error(payload.error?.message||payload.error||`Request failed (${response.status})`);const raw=payload.choices?.[0]?.message?.content;const content=typeof raw==='string'?raw:Array.isArray(raw)?raw.map((part:any)=>part.text??'').join(''):payload.choices?.[0]?.message?.tool_calls?JSON.stringify(payload.choices[0].message.tool_calls,null,2):'The provider returned an empty assistant message.';const usage=payload.usage?`${formatTokens(payload.usage.prompt_tokens??payload.usage.input_tokens)} input · ${formatTokens(payload.usage.completion_tokens??payload.usage.output_tokens)} output tokens`:undefined;setMessages((current)=>[...current,{id:crypto.randomUUID(),role:'assistant',content,usage}]);}catch(cause){setError(cause instanceof Error?cause.message:'Request failed. Check the model/provider connection.');}finally{setSending(false);}}
@@ -546,12 +578,30 @@ function ChatPage() {
   return <><PageHeading eyebrow="LOCAL AI PLAYGROUND" title="Chat" subtitle="Test any exposed model through your local OpenAI-compatible gateway." action={<button className="button button-secondary" onClick={()=>{setMessages([]);setError('');}} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>}/>
     <section className="panel chat-playground"><div className="chat-toolbar"><label><span>MODEL</span><select value={model} onChange={(event)=>setModel(event.target.value)} disabled={loadingModels||!models.length}>{models.map((item)=><option key={item.id} value={item.id}>{item.id}{item.provider?` · ${item.provider}`:item.owned_by==='multi-router'?' · pooled failover':''}</option>)}</select></label><button className="icon-button" aria-label="Refresh model list" onClick={()=>void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels?'spin':''}/></button>{selected&&<span className="chat-model-hint">{selected.provider?`Pinned to ${selected.provider}`:selected.owned_by==='multi-router'?'Provider failover pool':`Provider · ${selected.owned_by}`}</span>}</div>
       {modelError&&<div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={()=>void loadModels()}>Retry</button></div>}
-      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty"><Boxes size={22}/><strong>No models available yet</strong><span>Connect a provider, add a key, and select at least one model first.</span></div>}
+      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty"><Boxes size={22}/><strong>No chat models enabled</strong><span>Open Models and enable the Chat capability for at least one selected model.</span></div>}
       <div className="chat-messages">{messages.length===0&&!loadingModels&&models.length>0&&<div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={()=>setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message)=><article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role==='user'?'You':'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage&&<small>{message.usage}</small>}</article>)}{sending&&<article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Thinking…</div></article>}<div ref={endRef}/></div>
       {error&&<div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
       <form className="chat-composer" onSubmit={(event)=>void sendMessage(event)}><textarea value={input} onChange={(event)=>setInput(event.target.value)} onKeyDown={(event)=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void sendMessage();}}} placeholder={models.length?'Message your model…':'Select a model to start'} disabled={!model||sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim()||!model||sending}>{sending?<LoaderCircle size={16} className="spin"/>:<Send size={16}/>}Send</button></div></form>
       <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts go to the selected upstream provider. They are not stored in local reports or activity logs.</span></div>
     </section>
+  </>;
+}
+
+type GeneratedImage={url?:string;b64_json?:string;revised_prompt?:string};
+function ImagesPage({navigate}:{navigate:(path:string)=>void}) {
+  const [models,setModels]=useState<ChatModel[]>([]);const [model,setModel]=useState('');const [prompt,setPrompt]=useState('');const [size,setSize]=useState('1024x1024');const [images,setImages]=useState<GeneratedImage[]>([]);const [loadingModels,setLoadingModels]=useState(true);const [generating,setGenerating]=useState(false);const [error,setError]=useState('');const [modelError,setModelError]=useState('');
+  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');const available=result.data.filter((item)=>item.capabilities?.includes('image_generation'));setModels(available);setModel((current)=>available.some((item)=>item.id===current)?current:available[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load image models.');}finally{setLoadingModels(false);}},[]);
+  useEffect(()=>{void loadModels();},[loadModels]);
+  async function generate(event:React.FormEvent){event.preventDefault();if(!model||!prompt.trim()||generating)return;setGenerating(true);setError('');setImages([]);try{const response=await fetch('/v1/images/generations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,prompt:prompt.trim(),size,n:1})});const payload=await response.json().catch(()=>({}));if(!response.ok)throw new Error(payload.error?.message||payload.error||`Image request failed (${response.status})`);if(!Array.isArray(payload.data)||!payload.data.length)throw new Error('The provider returned no image data.');setImages(payload.data);}catch(cause){setError(cause instanceof Error?cause.message:'Image generation failed. Check the provider and retry.');}finally{setGenerating(false);}}
+  const selected=models.find((item)=>item.id===model);
+  return <><PageHeading eyebrow="LOCAL IMAGE PLAYGROUND" title="Images" subtitle="Generate images through the OpenAI-compatible images endpoint." action={<button className="button button-secondary" onClick={()=>void loadModels()} disabled={loadingModels}><RefreshCw size={15} className={loadingModels?'spin':''}/> Refresh models</button>}/>
+    <div className="image-playground-layout"><section className="panel image-controls"><div className="image-panel-heading"><div className="image-panel-icon"><ImageIcon size={19}/></div><div><h2>Image generation</h2><p>Only models explicitly marked for image generation are routed here.</p></div></div>
+      {modelError&&<div className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={()=>void loadModels()}>Retry</button></div>}
+      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty image-model-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={()=>navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
+      {models.length>0&&<form className="image-form" onSubmit={(event)=>void generate(event)}><label className="field-label">Image model<select value={model} onChange={(event)=>setModel(event.target.value)}>{models.map((item)=><option key={item.id} value={item.id}>{item.id}{item.provider?` · ${item.provider}`:item.owned_by==='multi-router'?' · failover pool':''}</option>)}</select></label>{selected&&<div className="image-route-note"><Route size={14}/>{selected.provider?`Pinned to ${selected.provider}`:selected.owned_by==='multi-router'?'Failover across image-enabled providers':`Route · ${selected.owned_by}`}</div>}<label className="field-label">Prompt<textarea value={prompt} onChange={(event)=>setPrompt(event.target.value)} rows={5} placeholder="Describe the image you want to generate…"/></label><label className="field-label">Size<select value={size} onChange={(event)=>setSize(event.target.value)}><option value="1024x1024">Square · 1024 × 1024</option><option value="1024x1536">Portrait · 1024 × 1536</option><option value="1536x1024">Landscape · 1536 × 1024</option><option value="512x512">Small · 512 × 512</option></select></label>{error&&<div className="chat-error image-error"><TriangleAlert size={15}/><span>{error}</span></div>}<button className="button button-primary image-generate-button" disabled={!prompt.trim()||!model||generating}>{generating?<LoaderCircle size={16} className="spin"/>:<ImageIcon size={16}/>} {generating?'Generating…':'Generate image'}</button></form>}
+      {loadingModels&&!models.length&&<div className="loading-card"><LoaderCircle size={18} className="spin"/> Finding image-capable models…</div>}
+      <div className="chat-privacy image-privacy"><LockKeyhole size={13}/><span>Prompts are sent to the chosen provider for generation, but are not stored in local reports.</span></div>
+    </section><section className="panel image-results"><div className="report-section-heading"><div><h2>Result</h2><p>{images.length?`${images.length} image${images.length===1?'':'s'} returned`:'Your generated image will appear here'}</p></div>{images.length>0&&<button className="text-button" onClick={()=>setImages([])}>Clear result <X size={13}/></button>}</div>{generating?<div className="image-result-empty"><LoaderCircle size={25} className="spin"/><strong>Creating your image…</strong><span>This can take a little while. You can stay on this page.</span></div>:images.length?images.map((image,index)=>{const src=image.url??(image.b64_json?`data:image/png;base64,${image.b64_json}`:'');return <figure className="generated-image" key={`${index}-${image.url??'base64'}`}>{src?<img src={src} alt={image.revised_prompt||`Generated image ${index+1}`}/>:<div className="image-result-empty">No preview available for this response.</div>}{image.revised_prompt&&<figcaption>{image.revised_prompt}</figcaption>}{src&&<a className="button button-secondary" href={src} download={`multi-router-image-${index+1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}</figure>}):<div className="image-result-empty"><div className="image-empty-icon"><ImageIcon size={26}/></div><strong>Ready when you are</strong><span>Pick an image model and describe what to create.</span></div>}</section></div>
   </>;
 }
 

@@ -22,3 +22,22 @@
 .model-provider-alias{display:block;margin-top:4px;color:#6854bd;font:500 9px 'DM Mono',monospace}.model-copy-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}.model-checkbox-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.copy-upstream-button{color:#8a94a0}.model-checkbox-row .model-checkbox-select{cursor:pointer}
 @media(max-width:850px){.model-provider-alias{font-size:10px}.model-copy-actions{gap:1px}.copy-model-button{width:42px;height:42px}}
 @media(max-width:680px){.model-copy-actions{gap:0}.copy-model-button{width:40px;height:42px}.model-checkbox-copy small{max-width:100%}.model-checkbox-row{gap:5px}.model-checkbox-select{gap:6px}}
+
+@media(max-width:680px){
+  .model-checkbox-row{display:grid;grid-template-columns:20px minmax(0,1fr) 68px;grid-template-rows:42px 42px;column-gap:6px;row-gap:0;height:96px;min-height:96px;flex:0 0 96px;padding:6px;align-items:center}
+  .model-checkbox-row>input{grid-column:1;grid-row:1;justify-self:center}
+  .model-checkbox-row>.model-checkbox-select{grid-column:2;grid-row:1;gap:5px;min-width:0}
+  .model-checkbox-row>.model-checkbox-select .model-checkbox-icon{width:23px;height:23px;flex:0 0 23px}
+  .model-checkbox-row>.model-copy-actions{grid-column:3;grid-row:1;justify-content:flex-end;width:68px}
+  .model-checkbox-row>.model-copy-actions .copy-model-button{width:32px;height:40px;min-width:32px}
+  .model-checkbox-row>.chat-capability-toggle{grid-column:2;grid-row:2;justify-self:start}
+  .model-checkbox-row>.model-capability-toggle:not(.chat-capability-toggle){grid-column:3;grid-row:2;justify-self:end}
+  .model-checkbox-row>.model-access-badge{display:none}
+}
+@media(max-width:680px){.model-checkbox-row>.model-capability-toggle{width:42px;min-height:38px;padding:1px 3px;gap:2px;justify-content:center}.model-checkbox-row>.model-capability-toggle input{width:16px;height:16px}}
+@media(max-width:680px){
+ .model-checkbox-row{grid-template-columns:20px minmax(0,1fr) 76px;grid-template-rows:44px 44px;height:100px;min-height:100px;flex-basis:100px}
+ .model-checkbox-row>.model-copy-actions{width:76px}
+ .model-checkbox-row>.model-copy-actions .copy-model-button{width:36px;height:44px;min-width:36px}
+ .model-checkbox-row>.model-capability-toggle{width:44px;min-height:44px;height:44px}
+}

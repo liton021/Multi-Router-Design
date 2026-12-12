@@ -19,15 +19,15 @@ For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serv
 ## Connect a provider and choose models
 
 1. Open **Providers** and add a provider with only a **name** and **OpenAI-compatible API base URL** (for example, `https://api.example.com/v1`).
-2. Open **API keys** in the sidebar, choose that provider, and add as many API keys as you need. Keys are tried in order if a request fails.
-3. Open **Models** in the sidebar, choose a provider, and load its model catalog. Search the model IDs and check only the models you want clients to access. Save the selection.
+2. Open **API keys** in the sidebar, choose that provider, and add as many API keys as you need. Requests start with the provider's last successful key, then cycle through the saved key order if it fails. Before any key succeeds, the first saved key is tried first. The last-success preference is kept in memory and resets when the gateway restarts.
+3. Open **Models** in the sidebar, choose a provider, and load its model catalog. Search the model IDs and check only the models you want clients to access. Each selected model can be enabled independently for **Chat** and **Image**. Turn off Chat for image-only models, and check Image to enable `POST /v1/images/generations`. Save the selection.
 4. Only checked model IDs from enabled providers with keys are exposed by `GET /v1/models`. For duplicate detection, Multi-Router compares the last `/`-separated component: `vendor-a/llama-3.3-70b` and `vendor-b/llama-3.3-70b` share the canonical name `llama-3.3-70b`. The original full upstream IDs stay available, and the API also exposes the canonical pooled ID plus provider-pinned IDs such as `groq::llama-3.3-70b` and `together::llama-3.3-70b`. The namespace is shown on the Models page. A qualified request goes only to that provider; pooled IDs use configured failover order. In every case the gateway forwards the exact original upstream ID. If one provider has multiple selected IDs with the same last component, it avoids guessing and leaves those IDs unaliased.
 
 Each dashboard section has its own direct URL: `/`, `/provider`, `/api-keys`, `/models`, `/api-access`, and `/activity`. A provider's separate key and model pages are `/api-keys/<provider-id>` and `/models/<provider-id>`. These routes can be opened directly or bookmarked.
 
 Provider keys are not returned to the browser after saving. The dashboard shows only the last four characters as a local key-slot hint.
 
-The **Chat** page lets you test exposed models directly through the gateway. The **Reports** page keeps an append-only local history of chat-completion calls, including successes, failures, provider/key attempts, duration, and token usage when the upstream returns it. Reports can be filtered to the last 24 hours, 7 days, 30 days, or lifetime. Prompts and responses are not written to report files; token counts are marked unknown when an upstream omits usage.
+The **Chat** page lets you test exposed models directly through the gateway. The **Images** page tests models marked for image generation. The gateway supports OpenAI-compatible `POST /v1/images/generations`; image-edit uploads and vision-specific chat handling are not included yet. The **Reports** page keeps an append-only local history of chat and image-generation calls, including successes, failures, provider/key attempts, duration, image counts, and token usage when the upstream returns it. Reports can be filtered to the last 24 hours, 7 days, 30 days, or lifetime. Prompts and responses are not written to report files; token counts are marked unknown when an upstream omits usage.
 
 ## Client configuration
 
@@ -35,6 +35,7 @@ Use `http://127.0.0.1:8787/v1` as the base URL in a local client. The gateway cu
 
 - `GET /v1/models`
 - `POST /v1/chat/completions` (including upstream streaming passthrough)
+- `POST /v1/images/generations` (for provider/model routes manually marked for image generation)
 
 Example:
 
