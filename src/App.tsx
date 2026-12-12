@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity as ActivityIcon, ArrowLeft, ArrowRight, ArrowUpRight, Boxes, Check, CheckCircle2,
+  Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Boxes, Check, CheckCircle2,
   ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
   Gauge, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   RefreshCw, Route, Search, Settings2, ShieldCheck, Sparkles, Terminal,
@@ -12,8 +12,9 @@ type Provider = {
   keyCount: number; keyHints: string[]; selectedModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
 };
 type Activity = {
-  id: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
+  id: string; requestId: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
 };
+type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
 type Status = { ok: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
 type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Activity';
 type Draft = { id?: string; name: string; baseUrl: string };
@@ -27,6 +28,8 @@ const navItems: { label: Exclude<Page, 'API key detail' | 'Model detail'>; icon:
   { label: 'API access', icon: Code2 }, { label: 'Activity', icon: ActivityIcon },
 ];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
+const MODEL_ROW_HEIGHT = 62;
+type ModelFilter = 'all' | 'selected' | 'unselected';
 
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...options?.headers } });
@@ -38,6 +41,15 @@ async function api<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 function shortUrl(value: string) { try { return new URL(value).host; } catch { return value; } }
+function groupRequests(activity: Activity[]): RequestActivity[] {
+  const groups = new Map<string, Activity[]>();
+  for (const entry of activity) groups.set(entry.requestId || entry.id, [...(groups.get(entry.requestId || entry.id) ?? []), entry]);
+  return [...groups].map(([requestId, newestFirst]) => {
+    const attempts = [...newestFirst].reverse();
+    const successfulAttempt = attempts.find((entry) => entry.result === 'success');
+    return { requestId, at: attempts[0].at, model: attempts[0].model, result: successfulAttempt ? 'success' : 'failed', durationMs: attempts.reduce((total, entry) => total + entry.durationMs, 0), attempts, successfulAttempt };
+  });
+}
 function timeAgo(value: string) {
   const seconds = Math.max(1, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
   if (seconds < 60) return `${seconds}s ago`;
@@ -110,7 +122,7 @@ export default function App() {
     setStatus((current) => current ? {
       ...current,
       providerCount: next.length,
-      activeCount: next.filter((item) => item.enabled).length,
+      activeCount: next.filter((item) => item.enabled && item.keyCount > 0 && item.selectedModels.length > 0).length,
       keyCount: next.reduce((total, item) => total + item.keyCount, 0),
       modelCount: new Set(next.filter((item) => item.enabled && item.keyCount > 0).flatMap((item) => item.selectedModels)).size,
     } : current);
@@ -138,12 +150,22 @@ export default function App() {
       updateProviderState(result.provider); setToast(provider.enabled ? 'Provider paused' : 'Provider enabled');
     } catch (cause) { setToast(cause instanceof Error ? cause.message : 'Could not update provider'); }
   }
+  async function moveProvider(provider: Provider, delta: number) {
+    const from = providers.findIndex((item) => item.id === provider.id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= providers.length) return;
+    const ordered = [...providers]; [ordered[from], ordered[to]] = [ordered[to], ordered[from]];
+    try {
+      const result = await api<{ providers: Provider[] }>('/api/providers/reorder', { method: 'PUT', body: JSON.stringify({ providerIds: ordered.map((item) => item.id) }) });
+      setProviders(result.providers); setToast('Failover priority updated');
+    } catch (cause) { setToast(cause instanceof Error ? cause.message : 'Could not reorder providers'); }
+  }
   async function removeProvider(provider: Provider) {
     if (!window.confirm(`Remove ${provider.name} and its saved API keys?`)) return;
     try {
       await api(`/api/providers/${provider.id}`, { method: 'DELETE' });
       const next = providers.filter((item) => item.id !== provider.id); setProviders(next);
-      setStatus((current) => current ? { ...current, providerCount: next.length, activeCount: next.filter((item) => item.enabled).length, keyCount: next.reduce((total, item) => total + item.keyCount, 0), modelCount: new Set(next.filter((item) => item.enabled && item.keyCount > 0).flatMap((item) => item.selectedModels)).size } : current);
+      setStatus((current) => current ? { ...current, providerCount: next.length, activeCount: next.filter((item) => item.enabled && item.keyCount > 0 && item.selectedModels.length > 0).length, keyCount: next.reduce((total, item) => total + item.keyCount, 0), modelCount: new Set(next.filter((item) => item.enabled && item.keyCount > 0).flatMap((item) => item.selectedModels)).size } : current);
       setToast('Provider removed'); if (pathname.includes(provider.id)) navigate(pathname.startsWith('/api-keys/') ? '/api-keys' : pathname.startsWith('/models/') ? '/models' : '/provider');
     } catch (cause) { setToast(cause instanceof Error ? cause.message : 'Could not remove provider'); }
   }
@@ -172,11 +194,11 @@ export default function App() {
     </aside>
     {mobileNav && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? 'Gateway offline' : 'Gateway online'}</div><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
+      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? 'Local API offline' : 'Local API ready'}</div><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
       <div className="content-wrap">
         {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error} Check that the API server is running.</span><button onClick={() => void refresh()}>Retry</button></div>}
         {page === 'Overview' && <Overview providers={providers} activity={activity} status={status} gatewayUrl={gatewayUrl} navigate={navigate} onAdd={openAdd} onCopy={copy} loading={loading} />}
-        {page === 'Providers' && <ProvidersPage providers={filteredProviders} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/models/${provider.id}`)} onToggle={toggleProvider} onRemove={removeProvider} loading={loading} />}
+        {page === 'Providers' && <ProvidersPage providers={filteredProviders} allProviders={providers} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/models/${provider.id}`)} onToggle={toggleProvider} onRemove={removeProvider} onMove={moveProvider} loading={loading} />}
         {page === 'API keys' && <ApiKeysPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/api-keys/${provider.id}`)} loading={loading} />}
         {page === 'API key detail' && detailProvider && <ApiKeysDetail key={detailProvider.id} provider={detailProvider} onBack={() => navigate('/api-keys')} onUpdate={updateProviderState} onTest={() => void testProvider(detailProvider)} onEdit={() => openEdit(detailProvider)} onBrowseModels={() => navigate(`/models/${detailProvider.id}`)} onToast={setToast} />}
         {page === 'Models' && <ModelsPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/models/${provider.id}`)} onAdd={openAdd} loading={loading} />}
@@ -198,20 +220,21 @@ function Overview({ providers, activity, status, gatewayUrl, navigate, onAdd, on
   providers: Provider[]; activity: Activity[]; status: Status | null; gatewayUrl: string; navigate: (path: string) => void;
   onAdd: () => void; onCopy: (text: string, label?: string) => void; loading: boolean;
 }) {
-  const active = providers.filter((provider) => provider.enabled);
-  const successRate = activity.length ? Math.round((activity.filter((entry) => entry.result === 'success').length / activity.length) * 100) : null;
+  const ready = providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0);
+  const completedRequests = groupRequests(activity);
+  const successRate = completedRequests.length ? Math.round((completedRequests.filter((request) => request.result === 'success').length / completedRequests.length) * 100) : null;
   return <>
     <PageHeading eyebrow="YOUR AI CONTROL PLANE" title="Good things, routed." subtitle="One endpoint. All your AI providers. Zero key juggling." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Connect provider</button>} />
     <div className="welcome-banner"><div className="banner-orb orb-one" /><div className="banner-orb orb-two" /><div className="banner-content"><div className="banner-icon"><Sparkles size={18} /></div><div><div className="banner-kicker">YOUR GATEWAY IS READY</div><h2>All your models. One simple connection.</h2><p>Add a provider, load its model catalog, and choose exactly what to expose.</p></div></div><button className="banner-link" onClick={() => navigate(providers.length ? '/models' : '/provider')}>{providers.length ? 'Browse models' : 'Get started'}<ArrowRight size={16} /></button></div>
     <div className="stat-grid">
-      <StatCard icon={Route} label="Connected providers" value={String(status?.activeCount ?? active.length).padStart(2, '0')} note={`${providers.length} configured in total`} tone="violet" />
+      <StatCard icon={Route} label="Ready providers" value={String(status?.activeCount ?? ready.length).padStart(2, '0')} note="Enabled, keyed, and model-routed" tone="violet" />
       <StatCard icon={KeyRound} label="API keys" value={String(status?.keyCount ?? providers.reduce((total, item) => total + item.keyCount, 0)).padStart(2, '0')} note="Stored locally on device" tone="amber" />
-      <StatCard icon={Command} label="Selected models" value={String(status?.modelCount ?? new Set(active.flatMap((item) => item.selectedModels)).size).padStart(2, '0')} note="Only selected models are exposed" tone="blue" />
-      <StatCard icon={Gauge} label="Request success" value={successRate === null ? '—' : `${successRate}%`} note={activity.length ? `${activity.length} recent attempts` : 'Waiting for first request'} tone="green" />
+      <StatCard icon={Command} label="Selected models" value={String(status?.modelCount ?? new Set(ready.filter((item) => item.keyCount > 0).flatMap((item) => item.selectedModels)).size).padStart(2, '0')} note="Only selected models are exposed" tone="blue" />
+      <StatCard icon={Gauge} label="Request success" value={successRate === null ? '—' : `${successRate}%`} note={completedRequests.length ? `Last ${completedRequests.length} gateway requests` : 'Waiting for first request'} tone="green" />
     </div>
     <div className="section-heading"><div><h2>Connected providers</h2><p>Manage provider credentials and model access in their dedicated pages</p></div><button className="text-button" onClick={() => navigate('/provider')}>View all <ArrowRight size={15} /></button></div>
     {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading your workspace…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="provider-grid">{providers.slice(0, 4).map((provider) => <ProviderCard key={provider.id} provider={provider} onOpen={() => navigate(`/models/${provider.id}`)} />)}</div>}
-    <div className="bottom-grid"><div className="panel recent-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Latest requests through your gateway</p></div><button className="icon-button" aria-label="View all activity" onClick={() => navigate('/activity')}><ArrowUpRight size={16} /></button></div>{activity.length === 0 ? <div className="empty-activity"><div className="empty-icon"><ActivityIcon size={18} /></div><div><strong>No activity just yet</strong><span>Requests will show here after they start flowing.</span></div></div> : activity.slice(0, 4).map((entry) => <ActivityRow key={entry.id} entry={entry} />)}</div>
+    <div className="bottom-grid"><div className="panel recent-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Latest requests through your gateway</p></div><button className="icon-button" aria-label="View all activity" onClick={() => navigate('/activity')}><ArrowUpRight size={16} /></button></div>{activity.length === 0 ? <div className="empty-activity"><div className="empty-icon"><ActivityIcon size={18} /></div><div><strong>No activity just yet</strong><span>Requests will show here after they start flowing.</span></div></div> : completedRequests.slice(0, 4).map((request) => <ActivityRow key={request.requestId} request={request} />)}</div>
       <div className="panel endpoint-panel"><div className="panel-heading"><div><h2>Your API endpoint</h2><p>Use this URL in any OpenAI-compatible client</p></div><div className="endpoint-icon"><Code2 size={17} /></div></div><div className="endpoint-box"><span>{gatewayUrl}</span><button onClick={() => onCopy(gatewayUrl, 'Gateway URL copied')} aria-label="Copy gateway URL"><Copy size={15} /></button></div><div className="endpoint-foot"><span><span className="live-dot" /> Ready to receive requests</span><button className="text-button text-button-small" onClick={() => navigate('/api-access')}>Setup guide <ArrowRight size={13} /></button></div></div></div>
   </>;
 }
@@ -222,15 +245,15 @@ function EmptyProviders({ onAdd }: { onAdd: () => void }) {
   return <div className="empty-state"><div className="empty-illustration"><div className="empty-circle"><Route size={26} /></div><div className="empty-spark spark-a">✦</div><div className="empty-spark spark-b">✳</div></div><h3>Nothing connected. Yet.</h3><p>Add a provider with its name and base URL. Then manage credentials in API keys and model access in Models.</p><button className="button button-secondary" onClick={onAdd}><Plus size={16} /> Connect your first provider</button><div className="security-note"><LockKeyhole size={13} /> Your API keys stay local on this device</div></div>;
 }
 function ProviderCard({ provider, onOpen }: { provider: Provider; onOpen: () => void }) {
-  return <button className={`provider-card provider-card-button ${!provider.enabled ? 'provider-disabled' : ''}`} onClick={onOpen}><div className="provider-top"><div className="provider-logo">{initials(provider.name)}</div><div className="provider-title"><strong>{provider.name}</strong><span>{shortUrl(provider.baseUrl)}</span></div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Active' : 'Paused'}</span></div><div className="provider-model"><span>SELECTED MODELS</span><strong>{provider.selectedModels.length ? `${provider.selectedModels.length} model${provider.selectedModels.length === 1 ? '' : 's'} enabled` : 'No models selected yet'}</strong></div><div className="provider-divider" /><div className="provider-footer"><span className="key-count"><Boxes size={14} />{provider.selectedModels.length} model{provider.selectedModels.length === 1 ? '' : 's'} selected</span><span className="provider-open-link">Browse models <ArrowRight size={13} /></span></div></button>;
+  return <button className={`provider-card provider-card-button ${!provider.enabled ? 'provider-disabled' : ''}`} onClick={onOpen}><div className="provider-top"><div className="provider-logo">{initials(provider.name)}</div><div className="provider-title"><strong>{provider.name}</strong><span>{shortUrl(provider.baseUrl)}</span></div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><div className="provider-model"><span>SELECTED MODELS</span><strong>{provider.selectedModels.length ? `${provider.selectedModels.length} model${provider.selectedModels.length === 1 ? '' : 's'} enabled` : 'No models selected yet'}</strong></div><div className="provider-divider" /><div className="provider-footer"><span className="key-count"><Route size={14} />{provider.enabled && provider.keyCount && provider.selectedModels.length ? 'Ready route' : provider.enabled ? 'Setup incomplete' : 'Paused'}</span><span className="provider-open-link">Browse models <ArrowRight size={13} /></span></div></button>;
 }
-function ProvidersPage({ providers, query, setQuery, onAdd, onOpen, onToggle, onRemove, loading }: {
-  providers: Provider[]; query: string; setQuery: (value: string) => void; onAdd: () => void; onOpen: (provider: Provider) => void;
-  onToggle: (provider: Provider) => void; onRemove: (provider: Provider) => void; loading: boolean;
+function ProvidersPage({ providers, allProviders, query, setQuery, onAdd, onOpen, onToggle, onRemove, onMove, loading }: {
+  providers: Provider[]; allProviders: Provider[]; query: string; setQuery: (value: string) => void; onAdd: () => void; onOpen: (provider: Provider) => void;
+  onToggle: (provider: Provider) => void; onRemove: (provider: Provider) => void; onMove: (provider: Provider, delta: number) => void; loading: boolean;
 }) {
   return <><PageHeading eyebrow="ROUTING CONFIGURATION" title="Providers" subtitle="Add upstream APIs with just a name and base URL. Keys and model access have their own pages." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add provider</button>} />
-    <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Search providers or model IDs…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status"><span className="live-dot" />{providers.filter((provider) => provider.enabled).length} active</div></div>
-    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="provider-list">{providers.map((provider) => <div className="provider-row provider-row-clickable" key={provider.id} onClick={() => onOpen(provider)}><div className="provider-logo">{initials(provider.name)}</div><div className="provider-row-main"><div className="provider-row-title"><strong>{provider.name}</strong><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Active' : 'Paused'}</span></div><span className="provider-url">{provider.baseUrl}</span><div className="provider-row-meta"><span><Route size={13} /> Provider endpoint configured</span></div></div><button className={`toggle ${provider.enabled ? 'toggle-on' : ''}`} onClick={(event) => { event.stopPropagation(); onToggle(provider); }} aria-label={provider.enabled ? 'Pause provider' : 'Enable provider'}><span /></button><div className="row-menu"><button className="icon-button" aria-label={`Open ${provider.name}`} onClick={(event) => { event.stopPropagation(); onOpen(provider); }}><Settings2 size={16} /></button><button className="icon-button danger-hover" aria-label={`Remove ${provider.name}`} onClick={(event) => { event.stopPropagation(); onRemove(provider); }}><Trash2 size={16} /></button></div></div>)}</div>}
+    <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Search providers or model IDs…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status"><span className="live-dot" />{providers.filter((provider) => provider.enabled).length} enabled</div></div>
+    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="provider-list">{providers.map((provider) => { const index = allProviders.findIndex((item) => item.id === provider.id); return <div className="provider-row provider-row-clickable" key={provider.id} onClick={() => onOpen(provider)}><div className="provider-logo">{initials(provider.name)}</div><div className="provider-row-main"><div className="provider-row-title"><strong>{provider.name}</strong><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><span className="provider-url">{provider.baseUrl}</span><div className="provider-row-meta"><span><Route size={13} /> Fallback priority {index + 1} · first route tried first</span></div></div><div className="provider-priority-controls" onClick={(event) => event.stopPropagation()}><button className="icon-button" aria-label={`Move ${provider.name} higher priority`} disabled={index === 0} onClick={() => onMove(provider, -1)}><ArrowUp size={16} /></button><button className="icon-button" aria-label={`Move ${provider.name} lower priority`} disabled={index === allProviders.length - 1} onClick={() => onMove(provider, 1)}><ArrowDown size={16} /></button></div><button className={`toggle ${provider.enabled ? 'toggle-on' : ''}`} onClick={(event) => { event.stopPropagation(); onToggle(provider); }} aria-label={provider.enabled ? 'Pause provider' : 'Enable provider'}><span /></button><div className="row-menu"><button className="icon-button" aria-label={`Open ${provider.name}`} onClick={(event) => { event.stopPropagation(); onOpen(provider); }}><Settings2 size={16} /></button><button className="icon-button danger-hover" aria-label={`Remove ${provider.name}`} onClick={(event) => { event.stopPropagation(); onRemove(provider); }}><Trash2 size={16} /></button></div></div>; })}</div>}
     <div className="info-strip"><ShieldCheck size={17} /><div><strong>Your credentials remain yours.</strong><span>Keys are stored in a private local file with restricted permissions and are never displayed again.</span></div><LockKeyhole size={16} className="info-lock" /></div>
   </>;
 }
@@ -240,7 +263,7 @@ function ModelsPage({ providers, query, setQuery, onOpen, onAdd, loading }: {
   return <><PageHeading eyebrow="MODEL CATALOG" title="Models" subtitle="Choose a provider to browse its model catalog and control what appears in your unified API." action={<button className="button button-secondary" onClick={onAdd}><Plus size={16} /> Add provider</button>} />
     <div className="models-intro panel"><div className="models-intro-icon"><Boxes size={19} /></div><div><strong>Only models you select are exposed</strong><span>Open a provider, load its available models, then tick the ones you want clients to see at <code>/v1/models</code>.</span></div><span className="models-total">{new Set(providers.flatMap((provider) => provider.selectedModels)).size} enabled</span></div>
     <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Find a provider…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status">{providers.length} provider{providers.length === 1 ? '' : 's'}</div></div>
-    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="model-provider-grid">{providers.map((provider) => <button key={provider.id} className="model-provider-card" onClick={() => onOpen(provider)}><div className="model-provider-top"><div className="provider-logo">{initials(provider.name)}</div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Active' : 'Paused'}</span></div><h3>{provider.name}</h3><span className="provider-url">{shortUrl(provider.baseUrl)}</span><div className="model-provider-stats"><span><Boxes size={14} />{provider.selectedModels.length} selected model{provider.selectedModels.length === 1 ? '' : 's'}</span></div><div className="provider-divider" /><span className="model-card-link">Browse models <ArrowRight size={14} /></span></button>)}</div>}
+    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="model-provider-grid">{providers.map((provider) => <button key={provider.id} className="model-provider-card" onClick={() => onOpen(provider)}><div className="model-provider-top"><div className="provider-logo">{initials(provider.name)}</div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><h3>{provider.name}</h3><span className="provider-url">{shortUrl(provider.baseUrl)}</span><div className="model-provider-stats"><span><Boxes size={14} />{provider.selectedModels.length} selected model{provider.selectedModels.length === 1 ? '' : 's'}</span></div><div className="provider-divider" /><span className="model-card-link">Browse models <ArrowRight size={14} /></span></button>)}</div>}
   </>;
 }
 
@@ -249,7 +272,7 @@ function ApiKeysPage({ providers, query, setQuery, onOpen, loading }: {
 }) {
   return <><PageHeading eyebrow="CREDENTIALS" title="API keys" subtitle="Choose a provider to view, add, or remove its API keys." />
     <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Search providers…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status">{providers.length} provider{providers.length === 1 ? '' : 's'}</div></div>
-    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <div className="empty-state"><div className="empty-icon"><KeyRound size={19} /></div><h3>No providers yet</h3><p>Add a provider first. Then come back here to manage its keys.</p></div> : <div className="model-provider-grid">{providers.map((provider) => <button key={provider.id} className="model-provider-card" onClick={() => onOpen(provider)}><div className="model-provider-top"><div className="provider-logo">{initials(provider.name)}</div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Active' : 'Paused'}</span></div><h3>{provider.name}</h3><span className="provider-url">{shortUrl(provider.baseUrl)}</span><div className="key-page-count"><KeyRound size={15} /><strong>{provider.keyCount}</strong><span>saved API key{provider.keyCount === 1 ? '' : 's'}</span></div><div className="provider-divider" /><span className="model-card-link">Manage API keys <ArrowRight size={14} /></span></button>)}</div>}
+    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <div className="empty-state"><div className="empty-icon"><KeyRound size={19} /></div><h3>No providers yet</h3><p>Add a provider first. Then come back here to manage its keys.</p></div> : <div className="model-provider-grid">{providers.map((provider) => <button key={provider.id} className="model-provider-card" onClick={() => onOpen(provider)}><div className="model-provider-top"><div className="provider-logo">{initials(provider.name)}</div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><h3>{provider.name}</h3><span className="provider-url">{shortUrl(provider.baseUrl)}</span><div className="key-page-count"><KeyRound size={15} /><strong>{provider.keyCount}</strong><span>saved API key{provider.keyCount === 1 ? '' : 's'}</span></div><div className="provider-divider" /><span className="model-card-link">Manage API keys <ArrowRight size={14} /></span></button>)}</div>}
   </>;
 }
 
@@ -259,6 +282,8 @@ function ApiKeysDetail({ provider, onBack, onUpdate, onToast, onTest, onEdit, on
 }) {
   const [keysInput, setKeysInput] = useState('');
   const [saving, setSaving] = useState(false);
+  const [testingKey, setTestingKey] = useState<number | null>(null);
+  const [keyResults, setKeyResults] = useState<Record<number, { ok: boolean; message: string; durationMs: number }>>({});
   async function addKeys(event: React.FormEvent) {
     event.preventDefault();
     const keys = keysInput.split(/[\n,]/).map((key) => key.trim()).filter(Boolean);
@@ -274,14 +299,32 @@ function ApiKeysDetail({ provider, onBack, onUpdate, onToast, onTest, onEdit, on
     if (!window.confirm(`Remove API key slot ${index + 1}?`)) return;
     try {
       const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}/keys/${index}`, { method: 'DELETE' });
-      onUpdate(result.provider); onToast('API key removed');
+      onUpdate(result.provider); setKeyResults({}); onToast('API key removed');
     } catch (cause) { onToast(cause instanceof Error ? cause.message : 'Could not remove key'); }
+  }
+  async function testKey(index: number) {
+    setTestingKey(index);
+    try {
+      const result = await api<{ ok: boolean; message: string; durationMs: number }>(`/api/providers/${provider.id}/keys/${index}/test`, { method: 'POST' });
+      setKeyResults((current) => ({ ...current, [index]: result }));
+    } catch (cause) { setKeyResults((current) => ({ ...current, [index]: { ok: false, message: cause instanceof Error ? cause.message : 'Test failed', durationMs: 0 } })); }
+    finally { setTestingKey(null); }
+  }
+  async function moveKey(index: number, delta: number) {
+    const to = index + delta;
+    if (to < 0 || to >= provider.keyCount) return;
+    const order = Array.from({ length: provider.keyCount }, (_, item) => item);
+    [order[index], order[to]] = [order[to], order[index]];
+    try {
+      const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}/keys/order`, { method: 'PUT', body: JSON.stringify({ order }) });
+      onUpdate(result.provider); setKeyResults({}); onToast('Key fallback order updated');
+    } catch (cause) { onToast(cause instanceof Error ? cause.message : 'Could not reorder keys'); }
   }
   return <>
     <button className="back-link" onClick={onBack}><ArrowLeft size={15} /> Back to API key providers</button>
-    <PageHeading eyebrow="PROVIDER CREDENTIALS" title={provider.name} subtitle={provider.baseUrl} action={<div className="detail-heading-actions"><button className="button button-secondary" onClick={onTest}><Zap size={15} /> Test connection</button><button className="button button-primary" onClick={onEdit}><Settings2 size={15} /> Provider settings</button></div>} />
+    <PageHeading eyebrow="PROVIDER CREDENTIALS" title={provider.name} subtitle={provider.baseUrl} action={<div className="detail-heading-actions"><button className="button button-secondary" onClick={onTest}><Zap size={15} /> Test route</button><button className="button button-primary" onClick={onEdit}><Settings2 size={15} /> Provider settings</button></div>} />
     <section className="panel api-keys-detail-panel"><div className="api-keys-heading"><div className="endpoint-icon"><KeyRound size={18} /></div><div><h2>Keys for {provider.name}</h2><p>Add as many keys as you need. The gateway tries them in order when a request fails.</p></div><span className="key-count-pill">{provider.keyCount} saved</span></div>
-      {provider.keyHints.length ? <div className="saved-key-list keys-detail-list">{provider.keyHints.map((hint, index) => <div className="saved-key-row" key={`${provider.id}-${index}`}><div className="key-row-icon"><KeyRound size={14} /></div><span>{hint}</span><small>Fallback slot {index + 1}</small><button className="icon-button danger-hover" aria-label={`Remove ${hint}`} onClick={() => void removeKey(index)}><Trash2 size={14} /></button></div>)}</div> : <div className="no-keys-note keys-empty-note"><LockKeyhole size={15} /><span>No API keys saved for this provider yet. Add one below to load its available models.</span></div>}
+      {provider.keyHints.length ? <div className="saved-key-list keys-detail-list">{provider.keyHints.map((hint, index) => <div className="saved-key-row key-managed-row" key={`${provider.id}-${index}`}><div className="key-row-icon"><KeyRound size={14} /></div><span className="key-slot-label">{hint}</span><small className="key-order-label">Try #{index + 1}</small>{keyResults[index] && <span className={`key-test-result ${keyResults[index].ok ? 'test-ok' : 'test-failed'}`} title={keyResults[index].message}>{keyResults[index].ok ? 'Working' : 'Failed'} · {keyResults[index].durationMs}ms</span>}<div className="key-row-actions"><button className="key-test-button" disabled={testingKey === index} onClick={() => void testKey(index)}>{testingKey === index ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}{testingKey === index ? 'Testing' : 'Test'}</button><button className="icon-button" aria-label={`Move ${hint} earlier`} disabled={index === 0} onClick={() => void moveKey(index, -1)}><ArrowUp size={15} /></button><button className="icon-button" aria-label={`Move ${hint} later`} disabled={index === provider.keyCount - 1} onClick={() => void moveKey(index, 1)}><ArrowDown size={15} /></button><button className="icon-button danger-hover" aria-label={`Remove ${hint}`} onClick={() => void removeKey(index)}><Trash2 size={14} /></button></div></div>)}</div> : <div className="no-keys-note keys-empty-note"><LockKeyhole size={15} /><span>No API keys saved for this provider yet. Add one below to load its available models.</span></div>}
       <form className="add-key-form api-keys-add-form" onSubmit={addKeys}><label className="field-label">Add API keys <span>Paste one or more keys, one per line or comma-separated.</span><textarea rows={4} value={keysInput} onChange={(event) => setKeysInput(event.target.value)} placeholder={'sk-…\nsk-…'} /></label><div className="keys-form-footer"><span><LockKeyhole size={13} /> Stored locally. Keys are never shown again after saving.</span><button className="button button-primary" disabled={saving}>{saving ? <LoaderCircle size={15} className="spin" /> : <Plus size={15} />}{saving ? 'Saving…' : 'Save keys'}</button></div></form>
       {provider.keyCount > 0 && <div className="keys-next-step"><span>Keys are ready. Choose which models to expose.</span><button className="text-button" onClick={onBrowseModels}>Go to model selection <ArrowRight size={14} /></button></div>}
     </section>
@@ -295,13 +338,21 @@ function ProviderModels({ provider, onBack, onEdit, onUpdate, onToast, onManageK
   const [models, setModels] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>(provider.selectedModels);
   const [modelSearch, setModelSearch] = useState('');
+  const [modelFilter, setModelFilter] = useState<ModelFilter>('all');
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(400);
+  const modelListRef = useRef<HTMLDivElement>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [savingModels, setSavingModels] = useState(false);
   const [modelError, setModelError] = useState('');
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
   const dirty = selected.length !== provider.selectedModels.length || selected.some((model) => !provider.selectedModels.includes(model));
-  const visibleModels = models.filter((model) => model.toLowerCase().includes(modelSearch.toLowerCase()));
+  const matchingModels = models.filter((model) => model.toLowerCase().includes(modelSearch.toLowerCase()));
+  const visibleModels = matchingModels.filter((model) => modelFilter === 'all' || (modelFilter === 'selected' ? selected.includes(model) : !selected.includes(model)));
   const selectedVisible = visibleModels.filter((model) => selected.includes(model)).length;
+  const startIndex = Math.max(0, Math.floor(listScrollTop / MODEL_ROW_HEIGHT) - 4);
+  const endIndex = Math.min(visibleModels.length, Math.ceil((listScrollTop + listViewportHeight) / MODEL_ROW_HEIGHT) + 4);
+  const renderedModels = visibleModels.slice(startIndex, endIndex);
 
   const loadModels = useCallback(async (force = false) => {
     if (!provider.keyCount) { setModelError('Add an API key first. API key management is on its own page.'); return; }
@@ -316,6 +367,18 @@ function ProviderModels({ provider, onBack, onEdit, onUpdate, onToast, onManageK
   }, [provider.id, provider.keyCount, provider.baseUrl, provider.selectedModels]);
   useEffect(() => { setSelected(provider.selectedModels); setModels([]); setModelError(''); setFetchedAt(null); }, [provider.id]);
   useEffect(() => { if (provider.keyCount) void loadModels(); }, [provider.id, provider.keyCount, provider.baseUrl]);
+  useEffect(() => {
+    setListScrollTop(0); modelListRef.current?.scrollTo({ top: 0 });
+  }, [modelSearch, modelFilter]);
+  useEffect(() => {
+    const node = modelListRef.current;
+    if (!node) return;
+    const measure = () => setListViewportHeight(node.clientHeight || 400);
+    measure();
+    if (typeof ResizeObserver === 'undefined') { window.addEventListener('resize', measure); return () => window.removeEventListener('resize', measure); }
+    const observer = new ResizeObserver(measure); observer.observe(node);
+    return () => observer.disconnect();
+  }, [models.length]);
 
   async function saveSelection() {
     setSavingModels(true);
@@ -326,6 +389,10 @@ function ProviderModels({ provider, onBack, onEdit, onUpdate, onToast, onManageK
     finally { setSavingModels(false); }
   }
   function toggleModel(model: string) { setSelected((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model]); }
+  async function copyModelId(model: string) {
+    try { await navigator.clipboard.writeText(model); onToast('Full model ID copied'); }
+    catch { onToast('Clipboard access is unavailable in this browser'); }
+  }
   function toggleVisible() {
     if (selectedVisible === visibleModels.length) setSelected((current) => current.filter((model) => !visibleModels.includes(model)));
     else setSelected((current) => [...new Set([...current, ...visibleModels])]);
@@ -337,12 +404,23 @@ function ProviderModels({ provider, onBack, onEdit, onUpdate, onToast, onManageK
     {!provider.keyCount && <div className="notice notice-models"><KeyRound size={16} /><span>Add API keys on the separate API keys page before loading models.</span><button onClick={onManageKeys}>Manage keys</button></div>}
     <section className="panel model-manager-panel model-manager-full">
       <div className="detail-panel-heading"><div className="panel-heading"><div><h2>Available models</h2><p>Only checked model IDs will be visible through <code>/v1/models</code>.</p></div><button className="button button-secondary refresh-models" onClick={() => void loadModels(true)} disabled={loadingModels || !provider.keyCount}>{loadingModels ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}{loadingModels ? 'Loading…' : models.length ? 'Refresh catalog' : 'Load models'}</button></div></div>
-      <div className="models-filter-row"><div className="search-wrap"><Search size={15} /><input placeholder="Search model IDs…" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} /></div><span className="model-selected-count"><b>{selected.length}</b> selected</span></div>
-      {fetchedAt && <div className="catalog-cache-note"><CheckCircle2 size={13} /> Catalog loaded {new Date(fetchedAt).toLocaleString()}</div>}
+      <div className="models-filter-row"><div className="search-wrap"><Search size={15} /><input aria-label="Search model IDs" placeholder="Search model IDs…" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} /></div><span className="model-selected-count"><b>{selected.length}</b> selected</span></div>
+      {fetchedAt && <div className="catalog-cache-note"><CheckCircle2 size={13} /> Catalog refreshed {new Date(fetchedAt).toLocaleString()}</div>}
       {modelError && <div className="model-error"><TriangleAlert size={15} /><span>{modelError}</span></div>}
       {!provider.keyCount ? <div className="models-empty"><div className="empty-icon"><KeyRound size={18} /></div><strong>API keys live on their own page</strong><span>Add a provider key first, then come back here to load models.</span><button className="button button-secondary" onClick={onManageKeys}>Go to API keys <ArrowRight size={14} /></button></div> : loadingModels && !models.length ? <div className="models-empty"><LoaderCircle size={19} className="spin" /><span>Fetching models from {provider.name}…</span></div> : models.length === 0 ? <div className="models-empty"><div className="empty-icon"><Boxes size={18} /></div><strong>No model catalog loaded</strong><span>Load the provider’s OpenAI-compatible /models catalog.</span></div> : <>
-        <div className="model-list-top"><label className="select-all"><input type="checkbox" checked={visibleModels.length > 0 && selectedVisible === visibleModels.length} onChange={toggleVisible} />Select all {visibleModels.length} shown</label><span>{models.length} available</span></div>
-        <div className="model-checkbox-list">{visibleModels.length ? visibleModels.map((model) => <label className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}><input type="checkbox" checked={selected.includes(model)} onChange={() => toggleModel(model)} /><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong>{model}</strong><small>{selected.includes(model) ? 'Included in unified API' : 'Hidden from unified API'}</small></span><span className={`model-access-badge ${selected.includes(model) ? 'is-included' : ''}`}>{selected.includes(model) ? 'Included' : 'Not selected'}</span></label>) : <div className="no-search-results">No model IDs match “{modelSearch}”.</div>}</div>
+        <div className="model-filter-tabs" role="group" aria-label="Filter models"><button className={modelFilter === 'all' ? 'filter-active' : ''} onClick={() => setModelFilter('all')}>All <b>{matchingModels.length}</b></button><button className={modelFilter === 'selected' ? 'filter-active' : ''} onClick={() => setModelFilter('selected')}>Selected <b>{matchingModels.filter((model) => selected.includes(model)).length}</b></button><button className={modelFilter === 'unselected' ? 'filter-active' : ''} onClick={() => setModelFilter('unselected')}>Hidden <b>{matchingModels.filter((model) => !selected.includes(model)).length}</b></button></div>
+        <div className="model-list-top"><label className="select-all"><input type="checkbox" checked={visibleModels.length > 0 && selectedVisible === visibleModels.length} onChange={toggleVisible} />Select all {visibleModels.length} filtered</label><span>{models.length} available</span></div>
+        <div className="model-checkbox-list" ref={modelListRef} onScroll={(event) => setListScrollTop(event.currentTarget.scrollTop)}>
+          <div className="virtual-spacer" style={{ height: startIndex * MODEL_ROW_HEIGHT }} />
+          {renderedModels.map((model, index) => { const modelIndex = startIndex + index; const modelInputId = `model-${provider.id}-${modelIndex}`; return <div className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}>
+            <input id={modelInputId} type="checkbox" checked={selected.includes(model)} onChange={() => toggleModel(model)} />
+            <label htmlFor={modelInputId} className="model-checkbox-select"><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong title={model}>{model}</strong><small>{selected.includes(model) ? 'Included in unified API' : 'Hidden from unified API'}</small></span></label>
+            <button className="copy-model-button" title={`Copy ${model}`} aria-label={`Copy full model ID ${model}`} onClick={() => void copyModelId(model)}><Copy size={15} /></button>
+            <span className={`model-access-badge ${selected.includes(model) ? 'is-included' : ''}`}>{selected.includes(model) ? 'Included' : 'Hidden'}</span>
+          </div>; })}
+          <div className="virtual-spacer" style={{ height: Math.max(0, (visibleModels.length - endIndex) * MODEL_ROW_HEIGHT) }} />
+          {!visibleModels.length && <div className="no-search-results">No model IDs match these filters.</div>}
+        </div>
         <div className="model-savebar"><span>{dirty ? 'Unsaved model selection changes' : 'Model selection is up to date'}</span><button className="button button-primary" onClick={() => void saveSelection()} disabled={!dirty || savingModels}>{savingModels ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{savingModels ? 'Saving…' : 'Save selection'}</button></div>
       </>}
     </section>
@@ -360,20 +438,24 @@ function ApiAccess({ gatewayUrl, providers, onCopy, copied, navigate }: { gatewa
     <div className="access-layout"><div className="access-main"><section className="panel access-panel"><div className="step-heading"><div className="step-number">01</div><div><h2>Set your base URL</h2><p>Replace your provider URL with this single gateway address.</p></div></div><div className="copy-field"><div className="copy-field-icon"><Radio size={17} /></div><code>{gatewayUrl}</code><button className="copy-button" onClick={() => onCopy(gatewayUrl, 'Base URL copied')}><Copy size={14} /> Copy</button></div><div className="hint-line"><span className="hint-dot" /> Selected model IDs are listed at <code>{gatewayUrl}/models</code></div></section>
       <section className="panel access-panel"><div className="step-heading"><div className="step-number">02</div><div><h2>Send your first request</h2><p>Use an exact model ID that you selected in Models.</p></div><button className="copy-icon" onClick={() => onCopy(code, 'Example copied')} title="Copy example"><Copy size={15} /></button></div><div className="code-window"><div className="code-head"><div className="window-dots"><i /><i /><i /></div><span>TERMINAL · CURL</span><button onClick={() => onCopy(code, 'Example copied')}><Copy size={13} />{copied ? 'Copied' : 'Copy'}</button></div><pre><code>{code}</code></pre></div><p className="code-note"><LockKeyhole size={13} /> The client-side bearer value is currently not used for provider authentication. Upstream keys are selected by the local gateway.</p></section>
       <section className="panel access-panel sdk-panel"><div className="step-heading"><div className="step-number">03</div><div><h2>Use any OpenAI SDK</h2><p>Just change the base URL. Keep your app code.</p></div></div><div className="sdk-row"><div className="sdk-name"><div className="sdk-icon"><Terminal size={16} /></div><div><strong>Node.js</strong><span>openai package</span></div></div><code className="sdk-install">npm install openai</code></div><div className="sdk-snippet"><pre>{`import OpenAI from "openai";\n\nconst ai = new OpenAI({\n  baseURL: "${gatewayUrl}",\n  apiKey: "local-gateway"\n});\n\nconst response = await ai.chat.completions.create({\n  model: "${modelNames[0] || 'select-a-model-first'}",\n  messages: [{ role: "user", content: "Hello!" }]\n});`}</pre></div></section></div>
-    <aside className="access-aside"><div className="aside-card aside-security"><div className="aside-icon"><ShieldCheck size={18} /></div><h3>Local-first by default</h3><p>Your dashboard and credentials run on your device in Termux. No cloud account. No data collection.</p><div className="aside-line"><Check size={14} /> Keys stay on this device</div><div className="aside-line"><Check size={14} /> Only selected models are public</div><div className="aside-line"><Check size={14} /> Fail over automatically</div></div><div className="aside-card"><div className="aside-mini-heading"><span className="live-dot" />ROUTING STATUS</div><div className="routing-metric"><strong>{providers.filter((provider) => provider.enabled).length}</strong><span>active providers</span></div><div className="routing-metric"><strong>{modelNames.length}</strong><span>public models</span></div><div className="routing-progress"><span style={{ width: `${Math.min(modelNames.length * 25, 100)}%` }} /></div><button className="aside-action" onClick={() => navigate('/models')}>Manage models <ArrowRight size={14} /></button></div><div className="aside-tip"><div><Sparkles size={15} />TIP</div><p>Enable the same model ID from more than one provider to create an automatic failover route.</p></div></aside></div>
+    <aside className="access-aside"><div className="aside-card aside-security"><div className="aside-icon"><ShieldCheck size={18} /></div><h3>Local-first by default</h3><p>Your dashboard and credentials run on your device in Termux. No cloud account. No data collection.</p><div className="aside-line"><Check size={14} /> Keys stay on this device</div><div className="aside-line"><Check size={14} /> Only selected models are public</div><div className="aside-line"><Check size={14} /> Fail over automatically</div></div><div className="aside-card"><div className="aside-mini-heading"><span className="live-dot" />ROUTING STATUS</div><div className="routing-metric"><strong>{providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0).length}</strong><span>ready routes</span></div><div className="routing-metric"><strong>{modelNames.length}</strong><span>public models</span></div><div className="routing-progress"><span style={{ width: `${Math.min(modelNames.length * 25, 100)}%` }} /></div><button className="aside-action" onClick={() => navigate('/models')}>Manage models <ArrowRight size={14} /></button></div><div className="aside-tip"><div><Sparkles size={15} />TIP</div><p>Enable the same model ID from more than one provider to create an automatic failover route.</p></div></aside></div>
   </>;
 }
 function ActivityPage({ activity }: { activity: Activity[] }) {
-  return <><PageHeading eyebrow="GATEWAY OBSERVABILITY" title="Activity" subtitle="A local, privacy-friendly history of requests and route attempts." />
-    <div className="panel activity-panel"><div className="activity-table-head"><span>RESULT</span><span>PROVIDER / MODEL</span><span>DETAILS</span><span>WHEN</span><span>TIME</span></div>{activity.length === 0 ? <div className="activity-empty-large"><div className="empty-icon"><ActivityIcon size={20} /></div><h3>Waiting for your first request</h3><p>When you send a request through the gateway, its route and result will show up here.</p></div> : activity.map((entry) => <ActivityTableRow key={entry.id} entry={entry} />)}</div>
+  const requests = groupRequests(activity);
+  return <><PageHeading eyebrow="GATEWAY OBSERVABILITY" title="Activity" subtitle="Gateway requests are grouped here; open each row to see provider and key attempts." />
+    <div className="panel activity-panel"><div className="activity-table-head"><span>RESULT</span><span>PROVIDER / MODEL</span><span>ROUTE ATTEMPTS</span><span>WHEN</span><span>TIME</span></div>{activity.length === 0 ? <div className="activity-empty-large"><div className="empty-icon"><ActivityIcon size={20} /></div><h3>Waiting for your first request</h3><p>When you send a request through the gateway, its route and result will show up here.</p></div> : requests.map((request) => <ActivityTableRow key={request.requestId} request={request} />)}</div>
     <div className="info-strip activity-retention"><ShieldCheck size={17} /><div><strong>Activity is stored locally.</strong><span>History includes provider, model, outcome, timing, and key slot—not prompt or response content.</span></div></div>
   </>;
 }
-function ActivityRow({ entry }: { entry: Activity }) {
-  return <div className="activity-row"><div className={`activity-result-icon ${entry.result}`}><Check size={13} /></div><div className="activity-row-copy"><strong>{entry.model}</strong><span>{entry.provider} · {entry.detail}</span></div><span className="activity-time">{timeAgo(entry.at)}</span><span className={`activity-outcome ${entry.result}`}>{entry.result === 'success' ? 'Success' : 'Failed'}</span></div>;
+function ActivityRow({ request }: { request: RequestActivity }) {
+  const route = request.successfulAttempt?.provider ?? request.attempts.map((attempt) => attempt.provider).join(' → ');
+  return <div className="activity-row"><div className={`activity-result-icon ${request.result}`}><Check size={13} /></div><div className="activity-row-copy"><strong>{request.model}</strong><span>{route} · {request.attempts.length} route attempt{request.attempts.length === 1 ? '' : 's'}</span></div><span className="activity-time">{timeAgo(request.at)}</span><span className={`activity-outcome ${request.result}`}>{request.result === 'success' ? 'Success' : 'Failed'}</span></div>;
 }
-function ActivityTableRow({ entry }: { entry: Activity }) {
-  return <div className="activity-table-row"><span className={`table-result ${entry.result}`}><i />{entry.result}</span><div className="table-provider"><strong>{entry.provider}</strong><span>{entry.model}</span></div><span className="table-detail">{entry.detail}</span><span className="table-time">{timeAgo(entry.at)}</span><span className="table-duration"><Clock3 size={13} />{entry.durationMs} ms</span></div>;
+function ActivityTableRow({ request }: { request: RequestActivity }) {
+  const route = request.successfulAttempt?.provider ?? request.attempts.map((attempt) => attempt.provider).join(' → ');
+  const details = request.attempts.map((attempt) => `${attempt.provider}: ${attempt.result} (${attempt.detail})`).join(' · ');
+  return <details className="activity-request"><summary className="activity-table-row"><span className={`table-result ${request.result}`}><i />{request.result}</span><div className="table-provider"><strong>{route}</strong><span>{request.model}</span></div><span className="table-detail">{request.attempts.length} provider/key attempt{request.attempts.length === 1 ? '' : 's'} · {details}</span><span className="table-time">{timeAgo(request.at)}</span><span className="table-duration"><Clock3 size={13} />{request.durationMs} ms</span></summary><div className="request-attempt-list">{request.attempts.map((attempt) => <div key={attempt.id} className="request-attempt"><span className={`table-result ${attempt.result}`}><i />{attempt.result}</span><strong>{attempt.provider}</strong><span>{attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div></details>;
 }
 function ProviderModal({ draft, setDraft, saving, onClose, onSave, provider }: {
   draft: Draft; setDraft: (draft: Draft) => void; saving: boolean; onClose: () => void; onSave: (event: React.FormEvent) => void; provider?: Provider;

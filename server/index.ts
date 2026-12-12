@@ -17,6 +17,7 @@ type Provider = {
 };
 type Activity = {
   id: string;
+  requestId: string;
   at: string;
   provider: string;
   model: string;
@@ -57,7 +58,7 @@ async function loadStore() {
         availableModels: Array.isArray(item.availableModels) ? item.availableModels : [],
         modelsFetchedAt: typeof item.modelsFetchedAt === 'string' ? item.modelsFetchedAt : null,
       })) : [],
-      activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60) : [],
+      activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60).map((item: any) => ({ ...item, requestId: typeof item.requestId === 'string' ? item.requestId : item.id })) : [],
     };
   } catch {
     store = emptyStore();
@@ -102,11 +103,31 @@ function providerById(id: string) {
   return store.providers.find((item) => item.id === id);
 }
 
+function networkFailure(error: unknown) {
+  const failure = error as Error & { cause?: { code?: string; message?: string } };
+  const code = failure?.cause?.code;
+  const messages: Record<string, string> = {
+    ENOTFOUND: 'DNS lookup failed for the provider host.',
+    EAI_AGAIN: 'DNS lookup timed out; retry when the network is stable.',
+    ECONNRESET: 'The provider or network reset the connection.',
+    EPIPE: 'The connection closed while sending the request.',
+    ECONNREFUSED: 'The provider refused the network connection.',
+    ETIMEDOUT: 'The connection to the provider timed out.',
+    UND_ERR_CONNECT_TIMEOUT: 'The connection to the provider timed out.',
+    CERT_HAS_EXPIRED: 'The provider TLS certificate has expired.',
+    ERR_TLS_CERT_ALTNAME_INVALID: 'The provider TLS certificate does not match its host.',
+    UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'The provider TLS certificate could not be verified.',
+  };
+  if (code && messages[code]) return `${messages[code]} (${code})`;
+  if (code) return `Could not reach the provider (${code}).`;
+  return 'Could not reach the provider. Check the base URL, DNS, network connection, and TLS settings, then retry.';
+}
+
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/api/status', (_req, res) => {
-  const active = store.providers.filter((provider) => provider.enabled);
+  const active = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0 && provider.selectedModels.length > 0);
   res.json({
     ok: true,
     service: 'Multi-Router',
@@ -139,6 +160,17 @@ app.post('/api/providers', async (req, res) => {
   store.providers.push(provider);
   await saveStore();
   res.status(201).json({ provider: publicProvider(provider) });
+});
+
+app.put('/api/providers/reorder', async (req, res) => {
+  const ids = req.body?.providerIds;
+  if (!Array.isArray(ids) || ids.length !== store.providers.length || new Set(ids).size !== store.providers.length || ids.some((id: unknown) => typeof id !== 'string' || !store.providers.some((provider) => provider.id === id))) {
+    return res.status(400).json({ error: 'Provider order must include every configured provider exactly once.' });
+  }
+  const byId = new Map(store.providers.map((provider) => [provider.id, provider]));
+  store.providers = (ids as string[]).map((id) => byId.get(id)!);
+  await saveStore();
+  res.json({ providers: store.providers.map(publicProvider) });
 });
 
 app.put('/api/providers/:id', async (req, res) => {
@@ -192,6 +224,36 @@ app.post('/api/providers/:id/keys', async (req, res) => {
   res.status(201).json({ provider: publicProvider(provider) });
 });
 
+app.put('/api/providers/:id/keys/order', async (req, res) => {
+  const provider = providerById(req.params.id);
+  if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  const order = req.body?.order;
+  if (!Array.isArray(order) || order.length !== provider.keys.length || new Set(order).size !== provider.keys.length || order.some((index: unknown) => !Number.isInteger(index) || (index as number) < 0 || (index as number) >= provider.keys.length)) {
+    return res.status(400).json({ error: 'Key order must include every key slot exactly once.' });
+  }
+  provider.keys = (order as number[]).map((index) => provider.keys[index]);
+  await saveStore();
+  res.json({ provider: publicProvider(provider) });
+});
+
+app.post('/api/providers/:id/keys/:index/test', async (req, res) => {
+  const provider = providerById(req.params.id);
+  if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  const index = Number(req.params.index);
+  if (!Number.isInteger(index) || index < 0 || index >= provider.keys.length) return res.status(404).json({ error: 'API key not found.' });
+  const started = Date.now();
+  try {
+    const response = await fetch(endpoint(provider.baseUrl, 'models'), {
+      headers: { Authorization: `Bearer ${provider.keys[index]}` }, signal: AbortSignal.timeout(12000),
+    });
+    const durationMs = Date.now() - started;
+    if (response.ok) return res.json({ ok: true, message: 'Key is accepted by the provider.', status: response.status, durationMs });
+    return res.json({ ok: false, message: `Provider returned HTTP ${response.status}.`, status: response.status, durationMs });
+  } catch (error) {
+    return res.json({ ok: false, message: networkFailure(error), durationMs: Date.now() - started });
+  }
+});
+
 app.delete('/api/providers/:id/keys/:index', async (req, res) => {
   const provider = providerById(req.params.id);
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
@@ -230,7 +292,7 @@ app.get('/api/providers/:id/models', async (req, res) => {
       lastError = `Provider returned HTTP ${upstream.status} while listing models.`;
       if (!isRetryable(upstream.status)) break;
     } catch (error) {
-      lastError = error instanceof Error ? error.message : lastError;
+      lastError = networkFailure(error);
     }
   }
   res.status(502).json({ error: lastError });
@@ -251,7 +313,7 @@ app.post('/api/providers/:id/test', async (req, res) => {
       lastError = `Provider returned HTTP ${response.status}.`;
       if (!isRetryable(response.status)) break;
     } catch (error) {
-      lastError = error instanceof Error ? error.message : lastError;
+      lastError = networkFailure(error);
     }
   }
   res.status(502).json({ ok: false, error: lastError, durationMs: Date.now() - start });
@@ -273,12 +335,13 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   if (!candidates.length) {
     return res.status(404).json({ error: { message: `No active route is configured for model "${requestedModel}".`, type: 'model_not_found' } });
   }
-  const started = Date.now();
+  const requestId = randomUUID();
   let finalStatus = 502;
   let finalMessage = 'All configured routes failed.';
   for (const provider of candidates) {
     for (let index = 0; index < provider.keys.length; index += 1) {
       const key = provider.keys[index];
+      const attemptStarted = Date.now();
       try {
         const upstream = await fetch(endpoint(provider.baseUrl, 'chat/completions'), {
           method: 'POST',
@@ -294,35 +357,43 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
           finalStatus = upstream.status;
           const body = await upstream.text();
           finalMessage = `Upstream returned HTTP ${upstream.status}.`;
-          record({ id: randomUUID(), at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `HTTP ${upstream.status} · key ${index + 1}`, durationMs: Date.now() - started });
+          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `HTTP ${upstream.status} · key ${index + 1}`, durationMs: Date.now() - attemptStarted });
           if (isRetryable(upstream.status)) continue;
           return res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(body);
         }
-        record({ id: randomUUID(), at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - started });
         const contentType = upstream.headers.get('content-type') || 'application/json';
         res.status(upstream.status).set('content-type', contentType);
-        if (!upstream.body) return res.end();
+        if (!upstream.body) {
+          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
+          return res.end();
+        }
         if (req.body?.stream) {
           const reader = upstream.body.getReader();
           res.on('close', () => void reader.cancel());
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (res.destroyed) { await reader.cancel(); return; }
             if (!res.write(Buffer.from(value))) await new Promise<void>((resolve) => res.once('drain', resolve));
           }
+          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
           return res.end();
         }
         const body = await upstream.text();
         try {
           const parsed = JSON.parse(body);
+          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
           return res.json(parsed);
         } catch {
+          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
           return res.status(upstream.status).type(contentType).send(body);
         }
       } catch (error) {
+        if (res.destroyed) return;
+        if (res.headersSent) { res.destroy(); return; }
         finalStatus = 502;
-        finalMessage = error instanceof Error ? error.message : 'Provider request failed.';
-        record({ id: randomUUID(), at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `Key ${index + 1} · ${finalMessage.slice(0, 70)}`, durationMs: Date.now() - started });
+        finalMessage = networkFailure(error);
+        record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `Key ${index + 1} · ${finalMessage.slice(0, 70)}`, durationMs: Date.now() - attemptStarted });
       }
     }
   }
