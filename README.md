@@ -1,1 +1,58 @@
 # Multi-Router
+
+A local-first AI API gateway for Android users running Node.js in Termux. Configure OpenAI-compatible upstreams and multiple API keys in a web dashboard, then send requests through one OpenAI-style base URL. If a key or upstream returns an authentication, rate-limit, timeout, or server error, the gateway tries the next configured key/route.
+
+## Run locally in Termux
+
+Install Node.js and Git in Termux, then clone this repository and run:
+
+```sh
+npm install
+npm run build
+npm start
+```
+
+Open **http://127.0.0.1:8787** on the same device. The production server binds to loopback by default so it is not exposed to your LAN. To explicitly bind to another interface, set `HOST` yourself; do not expose this unauthenticated MVP to the public internet.
+
+For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serves the dashboard and proxies API requests to the local Node server.
+
+## First route
+
+In the dashboard, add an upstream with:
+
+- **Provider name** — a label you recognize.
+- **API base URL** — the provider's OpenAI-compatible API root (for example, `https://api.example.com/v1`).
+- **Public model name** — the model alias your clients send, such as `quick-chat`.
+- **Upstream model** — the model identifier that provider expects.
+- **API keys** — one or more keys, one per line or comma-separated.
+
+You can configure multiple provider entries with the same public model alias. They become an ordered failover route. Within an entry, keys are tried in the order entered. The dashboard never returns complete saved keys; it shows only the last four characters as a local hint.
+
+## Client configuration
+
+Use `http://127.0.0.1:8787/v1` as the base URL in a local client. The gateway currently supports:
+
+- `GET /v1/models`
+- `POST /v1/chat/completions` (including upstream streaming passthrough)
+
+Example:
+
+```sh
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Authorization: Bearer local-gateway' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"quick-chat","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+The client-side bearer value is currently ignored; upstream API keys are selected and applied by the gateway. Authentication for clients is a planned hardening step before using this outside a trusted local device.
+
+## Local data and security
+
+Provider configuration and keys are written to `data/multi-router.json`, which is ignored by Git and created with owner-only file permissions where supported. The JSON file is **not encrypted**; protect the device and its local storage. Activity history stores route metadata and timing, not prompts or responses. Keep the gateway bound to loopback unless you add authentication and network protections.
+
+## Current MVP boundaries
+
+- Generic OpenAI-compatible chat-completions upstreams; provider-specific API differences may need adapters.
+- Sequential failover; no health-based cooldown, load balancing, or per-provider rate accounting yet.
+- Retrying authentication, rate-limit, timeout, selected upstream, and server errors. Invalid client requests are not retried.
+- Local dashboard and file-backed storage; no hosted accounts or cloud sync.
