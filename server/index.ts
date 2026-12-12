@@ -122,27 +122,53 @@ function providerById(id: string) {
   return store.providers.find((item) => item.id === id);
 }
 
+function modelLeaf(modelId: string) {
+  return modelId.split('/').at(-1) || modelId;
+}
+
 function getModelRoutes(): ModelRoute[] {
   const eligible = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0);
-  const groups = new Map<string, Provider[]>();
+  const rawGroups = new Map<string, Provider[]>();
+  const leafGroups = new Map<string, Array<{ model: string; provider: Provider }>>();
   for (const provider of eligible) for (const model of provider.selectedModels) {
-    const routes = groups.get(model) ?? [];
-    if (!routes.some((route) => route.id === provider.id)) routes.push(provider);
-    groups.set(model, routes);
+    const rawProviders = rawGroups.get(model) ?? [];
+    if (!rawProviders.some((item) => item.id === provider.id)) rawProviders.push(provider);
+    rawGroups.set(model, rawProviders);
+    const leaf = modelLeaf(model);
+    const entries = leafGroups.get(leaf) ?? [];
+    entries.push({ model, provider });
+    leafGroups.set(leaf, entries);
   }
-  const usedIds = new Set(groups.keys());
+
   const routes: ModelRoute[] = [];
-  for (const [model, providers] of groups) {
-    for (const provider of providers) routes.push({ id: model, upstreamModel: model, provider });
-    if (providers.length < 2) continue;
-    for (const provider of providers) {
-      let id = `${provider.modelAlias}::${model}`;
+  const routeKeys = new Set<string>();
+  const append = (id: string, upstreamModel: string, provider: Provider) => {
+    const key = `${id}\u0000${provider.id}\u0000${upstreamModel}`;
+    if (routeKeys.has(key)) return;
+    routeKeys.add(key);
+    routes.push({ id, upstreamModel, provider });
+  };
+  for (const [model, providers] of rawGroups) for (const provider of providers) append(model, model, provider);
+
+  const canonicalGroups = [...leafGroups].filter(([, entries]) => {
+    const perProvider = new Map<string, number>();
+    for (const entry of entries) perProvider.set(entry.provider.id, (perProvider.get(entry.provider.id) ?? 0) + 1);
+    return perProvider.size > 1 && [...perProvider.values()].every((count) => count === 1);
+  });
+  const usedIds = new Set(rawGroups.keys());
+  for (const [leaf] of canonicalGroups) usedIds.add(leaf);
+  for (const [leaf, entries] of canonicalGroups) {
+    for (const entry of entries) append(leaf, entry.model, entry.provider);
+    for (const entry of entries) {
+      let id = `${entry.provider.modelAlias}::${leaf}`;
       while (usedIds.has(id)) id = `multi-router/${id}`;
       usedIds.add(id);
-      routes.push({ id, upstreamModel: model, provider });
+      append(id, entry.model, entry.provider);
     }
   }
-  return routes;
+
+  const priority = new Map(eligible.map((provider, index) => [provider.id, index]));
+  return routes.sort((a, b) => (priority.get(a.provider.id) ?? 0) - (priority.get(b.provider.id) ?? 0));
 }
 
 function networkFailure(error: unknown) {

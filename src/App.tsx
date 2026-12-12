@@ -41,12 +41,17 @@ async function api<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 function shortUrl(value: string) { try { return new URL(value).host; } catch { return value; } }
+function modelLeaf(modelId: string) { return modelId.split('/').at(-1) || modelId; }
 function exposedModelId(model: string, provider: Provider, providers: Provider[], selectedModels = provider.selectedModels) {
+  const leaf = modelLeaf(model);
   const eligible = providers.filter((item) => item.enabled && item.keyCount > 0);
-  const collisions = eligible.filter((item) => item.id === provider.id ? selectedModels.includes(model) : item.selectedModels.includes(model));
-  if (collisions.length < 2) return model;
+  const entries = eligible.flatMap((item) => (item.id === provider.id ? selectedModels : item.selectedModels)
+    .filter((itemModel) => modelLeaf(itemModel) === leaf).map((itemModel) => ({ provider: item, model: itemModel })));
+  const perProvider = new Map<string, number>();
+  for (const entry of entries) perProvider.set(entry.provider.id, (perProvider.get(entry.provider.id) ?? 0) + 1);
+  if (perProvider.size < 2 || [...perProvider.values()].some((count) => count !== 1)) return model;
   const nativeIds = new Set(eligible.flatMap((item) => item.id === provider.id ? selectedModels : item.selectedModels));
-  let id = `${provider.modelAlias}::${model}`;
+  let id = `${provider.modelAlias}::${leaf}`;
   while (nativeIds.has(id)) id = `multi-router/${id}`;
   return id;
 }
@@ -423,7 +428,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
           <div className="virtual-spacer" style={{ height: startIndex * MODEL_ROW_HEIGHT }} />
           {renderedModels.map((model, index) => { const modelIndex = startIndex + index; const modelInputId = `model-${provider.id}-${modelIndex}`; const gatewayId = exposedModelId(model, provider, allProviders, selected); return <div className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}>
             <input id={modelInputId} type="checkbox" checked={selected.includes(model)} onChange={() => toggleModel(model)} />
-            <label htmlFor={modelInputId} className="model-checkbox-select"><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong title={model}>{model}</strong><small title={`Gateway ID: ${gatewayId}`}>{selected.includes(model) ? `Gateway ID: ${gatewayId}` : 'Hidden from unified API'}</small></span></label>
+            <label htmlFor={modelInputId} className="model-checkbox-select"><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong title={model}>{modelLeaf(model)}</strong><small title={`Gateway ID: ${gatewayId} · Upstream ID: ${model}`}>{selected.includes(model) ? `Gateway ID: ${gatewayId} · Upstream: ${model}` : 'Hidden from unified API'}</small></span></label>
             <div className="model-copy-actions"><button className="copy-model-button" title={`Copy gateway model ID ${gatewayId}`} aria-label={`Copy gateway model ID ${gatewayId}`} onClick={() => void copyModelId(gatewayId, 'Gateway model ID')}><Copy size={15} /></button>{gatewayId !== model && <button className="copy-model-button copy-upstream-button" title={`Copy upstream model ID ${model}`} aria-label={`Copy upstream model ID ${model}`} onClick={() => void copyModelId(model, 'Upstream model ID')}><Code2 size={15} /></button>}</div>
             <span className={`model-access-badge ${selected.includes(model) ? 'is-included' : ''}`}>{selected.includes(model) ? 'Included' : 'Hidden'}</span>
           </div>; })}
