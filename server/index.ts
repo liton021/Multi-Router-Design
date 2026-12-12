@@ -10,6 +10,8 @@ type Provider = {
   baseUrl: string;
   keys: string[];
   selectedModels: string[];
+  availableModels: string[];
+  modelsFetchedAt: string | null;
   enabled: boolean;
   createdAt: string;
 };
@@ -52,6 +54,8 @@ async function loadStore() {
         keys: Array.isArray(item.keys) ? item.keys : [],
         // Migrate configurations made before provider model selection existed.
         selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
+        availableModels: Array.isArray(item.availableModels) ? item.availableModels : [],
+        modelsFetchedAt: typeof item.modelsFetchedAt === 'string' ? item.modelsFetchedAt : null,
       })) : [],
       activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60) : [],
     };
@@ -69,6 +73,8 @@ function publicProvider(provider: Provider) {
     keyCount: provider.keys.length,
     keyHints: provider.keys.map((key, index) => `Key ${index + 1} ····${key.slice(-4)}`),
     selectedModels: provider.selectedModels,
+    availableModelCount: provider.availableModels.length,
+    modelsFetchedAt: provider.modelsFetchedAt,
     createdAt: provider.createdAt,
   };
 }
@@ -128,7 +134,7 @@ app.post('/api/providers', async (req, res) => {
   if (!['http:', 'https:'].includes(parsedUrl.protocol)) return res.status(400).json({ error: 'Base URL must use HTTP or HTTPS.' });
   const provider: Provider = {
     id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), keys: [],
-    selectedModels: [], enabled: true, createdAt: new Date().toISOString(),
+    selectedModels: [], availableModels: [], modelsFetchedAt: null, enabled: true, createdAt: new Date().toISOString(),
   };
   store.providers.push(provider);
   await saveStore();
@@ -150,8 +156,16 @@ app.put('/api/providers/:id', async (req, res) => {
   if (selectedModels !== undefined && (!Array.isArray(selectedModels) || selectedModels.some((model: unknown) => typeof model !== 'string'))) {
     return res.status(400).json({ error: 'Selected models must be a list of model IDs.' });
   }
+  if (selectedModels !== undefined && selectedModels.some((model: string) => !provider.availableModels.includes(model))) {
+    return res.status(400).json({ error: 'Select models from the provider’s discovered catalog.' });
+  }
   if (name !== undefined) provider.name = name.trim();
-  if (baseUrl !== undefined) provider.baseUrl = cleanBaseUrl(baseUrl);
+  if (baseUrl !== undefined && cleanBaseUrl(baseUrl) !== provider.baseUrl) {
+    provider.baseUrl = cleanBaseUrl(baseUrl);
+    provider.availableModels = [];
+    provider.modelsFetchedAt = null;
+    provider.selectedModels = [];
+  }
   if (typeof enabled === 'boolean') provider.enabled = enabled;
   if (selectedModels !== undefined) provider.selectedModels = [...new Set(selectedModels as string[])];
   await saveStore();
@@ -191,6 +205,10 @@ app.delete('/api/providers/:id/keys/:index', async (req, res) => {
 app.get('/api/providers/:id/models', async (req, res) => {
   const provider = providerById(req.params.id);
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  const forceRefresh = req.query.refresh === '1';
+  if (!forceRefresh && provider.availableModels.length) {
+    return res.json({ models: provider.availableModels, fetchedAt: provider.modelsFetchedAt, cached: true });
+  }
   if (!provider.keys.length) return res.status(400).json({ error: 'Add an API key before loading this provider’s models.' });
   let lastError = 'Could not load models from this provider.';
   for (const key of provider.keys) {
@@ -204,7 +222,10 @@ app.get('/api/providers/:id/models', async (req, res) => {
           ? [...new Set(payload.data.map((model) => model.id).filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))].sort((a, b) => a.localeCompare(b))
           : [];
         if (!models.length) return res.status(502).json({ error: 'The provider returned no model IDs in its /models response.' });
-        return res.json({ models });
+        provider.availableModels = models;
+        provider.modelsFetchedAt = new Date().toISOString();
+        await saveStore();
+        return res.json({ models, fetchedAt: provider.modelsFetchedAt, cached: false });
       }
       lastError = `Provider returned HTTP ${upstream.status} while listing models.`;
       if (!isRetryable(upstream.status)) break;

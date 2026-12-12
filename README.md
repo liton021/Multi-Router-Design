@@ -19,11 +19,11 @@ For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serv
 ## Connect a provider and choose models
 
 1. Open **Providers** and add a provider with only a **name** and **OpenAI-compatible API base URL** (for example, `https://api.example.com/v1`).
-2. Add one or more API keys on that provider's detail page. Keys can be entered one per line; they are tried in order if a request fails.
+2. Open **API keys** in the sidebar, choose that provider, and add as many API keys as you need. Keys are tried in order if a request fails.
 3. Open **Models** in the sidebar, choose a provider, and load its model catalog. Search the model IDs and check only the models you want clients to access. Save the selection.
 4. Only checked model IDs are returned from `GET /v1/models` and accepted by the unified chat endpoint. Selecting the same model ID on multiple providers creates an ordered failover route for that model.
 
-Each dashboard section has a direct URL: `/`, `/provider`, `/models`, `/api-access`, `/activity`; an individual provider uses `/provider/<provider-id>`. These routes can be opened directly or bookmarked.
+Each dashboard section has its own direct URL: `/`, `/provider`, `/api-keys`, `/models`, `/api-access`, and `/activity`. A provider's separate key and model pages are `/api-keys/<provider-id>` and `/models/<provider-id>`. These routes can be opened directly or bookmarked.
 
 Provider keys are not returned to the browser after saving. The dashboard shows only the last four characters as a local key-slot hint.
 
