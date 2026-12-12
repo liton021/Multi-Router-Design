@@ -1,4 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { Agent, setGlobalDispatcher } from 'undici';
+import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -35,6 +37,17 @@ type RequestReport = {
   id: string; at: string; model: string; task: 'chat' | 'image_generation'; result: 'success' | 'failed'; durationMs: number;
   provider?: string; status?: number; inputTokens?: number; outputTokens?: number; imageCount?: number; error?: string; attempts: ReportAttempt[];
 };
+
+// Never impose a gateway-side deadline on provider connections or response bodies.
+setGlobalDispatcher(new Agent({ connectTimeout: 0, headersTimeout: 0, bodyTimeout: 0 }));
+
+// Keep the process alive and observable if an unexpected error escapes a request handler.
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled asynchronous error; gateway remains running:', reason);
+});
+process.on('uncaughtException', (error, origin) => {
+  console.error(`Uncaught ${origin} error; gateway remains running:`, error);
+});
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -234,7 +247,7 @@ function networkFailure(error: unknown) {
 }
 
 app.disable('x-powered-by');
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: Infinity }));
 function asyncRoute(handler: (req: Request, res: Response) => Promise<unknown>) {
   return (req: Request, res: Response, next: NextFunction) => {
     void handler(req, res).catch(next);
@@ -380,7 +393,7 @@ app.post('/api/providers/:id/keys/:index/test', asyncRoute(async (req, res) => {
   const started = Date.now();
   try {
     const response = await fetch(endpoint(provider.baseUrl, 'models'), {
-      headers: { Authorization: `Bearer ${provider.keys[index]}` }, signal: AbortSignal.timeout(12000),
+      headers: { Authorization: `Bearer ${provider.keys[index]}` },
     });
     const durationMs = Date.now() - started;
     if (response.ok) return res.json({ ok: true, message: 'Key is accepted by the provider.', status: response.status, durationMs });
@@ -412,7 +425,7 @@ app.get('/api/providers/:id/models', asyncRoute(async (req, res) => {
   for (const key of provider.keys) {
     try {
       const upstream = await fetch(endpoint(provider.baseUrl, 'models'), {
-        headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000),
+        headers: { Authorization: `Bearer ${key}` },
       });
       if (upstream.ok) {
         const payload = await upstream.json() as { data?: Array<{ id?: unknown }> };
@@ -443,7 +456,7 @@ app.post('/api/providers/:id/test', asyncRoute(async (req, res) => {
   for (const key of provider.keys) {
     try {
       const response = await fetch(endpoint(provider.baseUrl, 'models'), {
-        headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(12000),
+        headers: { Authorization: `Bearer ${key}` },
       });
       if (response.ok) return res.json({ ok: true, message: 'Connection looks good.', durationMs: Date.now() - start });
       lastError = `Provider returned HTTP ${response.status}.`;
@@ -610,7 +623,6 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
             ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
           },
           body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
-          signal: AbortSignal.timeout(120000),
         });
         if (!upstream.ok) {
           finalStatus = upstream.status;
@@ -649,7 +661,7 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
             }
           };
           const cancelReader = () => {
-            try { void reader.cancel().catch(() => undefined); } catch { /* Cancellation is best-effort after disconnect/timeout. */ }
+            try { void reader.cancel().catch(() => undefined); } catch { /* Cancellation is best-effort after disconnect. */ }
           };
           res.once('close', cancelReader);
           try {
@@ -753,7 +765,7 @@ app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response
             Authorization: `Bearer ${provider.keys[index]}`,
             'Content-Type': 'application/json',
             ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
-          }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }), signal: AbortSignal.timeout(120000),
+          }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
         });
         if (!upstream.ok) {
           finalStatus = upstream.status;
@@ -799,4 +811,11 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 const port = Number(process.env.PORT || 8787);
 const host = process.env.HOST || '127.0.0.1';
 await loadStore();
-app.listen(port, host, () => console.log(`Multi-Router API listening on http://${host}:${port}`));
+const server = createServer(app);
+// Disable Node's inbound request, header, socket-idle, and keep-alive deadlines.
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 0;
+server.on('error', (error) => console.error('HTTP server error; gateway process remains running:', error));
+server.listen(port, host, () => console.log(`Multi-Router API listening on http://${host}:${port}`));

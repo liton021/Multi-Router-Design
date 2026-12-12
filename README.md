@@ -46,7 +46,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"provider-model-id-you-enabled","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-The client-side bearer value is currently ignored; upstream API keys are selected and applied by the gateway. Authentication for clients is a planned hardening step before using this outside a trusted local device.
+The client-side bearer value is currently ignored; upstream API keys are selected and applied by the gateway. Authentication for clients is a planned hardening step before using this outside a trusted local device. The gateway does not impose request-duration, provider-response, or JSON body-size limits. Provider/network failures can still occur independently, and a stalled request remains open until the client or provider closes it.
 
 ## Local data and security
 
