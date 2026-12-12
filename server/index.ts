@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { appendFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -55,12 +55,13 @@ function orderedKeyIndexes(provider: Provider) {
 }
 
 async function saveStore() {
-  writeQueue = writeQueue.then(async () => {
+  const write = writeQueue.catch(() => undefined).then(async () => {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     await writeFile(storePath, JSON.stringify(store, null, 2), { mode: 0o600 });
     await chmod(storePath, 0o600).catch(() => undefined);
   });
-  return writeQueue;
+  writeQueue = write.catch(() => undefined);
+  return write;
 }
 let reportWriteQueue = Promise.resolve();
 async function saveReport(report: RequestReport) {
@@ -142,7 +143,7 @@ function publicProvider(provider: Provider) {
 function record(activity: Activity) {
   store.activity.unshift(activity);
   store.activity = store.activity.slice(0, 60);
-  void saveStore();
+  void saveStore().catch(() => console.error('Could not persist local activity history.'));
 }
 
 function cleanBaseUrl(input: string) {
@@ -213,6 +214,7 @@ function getModelRoutes(): ModelRoute[] {
 
 function networkFailure(error: unknown) {
   const failure = error as Error & { cause?: { code?: string; message?: string } };
+  if (failure?.name === 'TimeoutError' || failure?.name === 'AbortError') return 'The provider request timed out. Check provider health and try again.';
   const code = failure?.cause?.code;
   const messages: Record<string, string> = {
     ENOTFOUND: 'DNS lookup failed for the provider host.',
@@ -233,6 +235,11 @@ function networkFailure(error: unknown) {
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
+function asyncRoute(handler: (req: Request, res: Response) => Promise<unknown>) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    void handler(req, res).catch(next);
+  };
+}
 
 app.get('/api/status', (_req, res) => {
   const active = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0 && provider.selectedModels.length > 0);
@@ -252,7 +259,7 @@ app.get('/api/providers', (_req, res) => {
   res.json({ providers: store.providers.map(publicProvider) });
 });
 
-app.post('/api/providers', async (req, res) => {
+app.post('/api/providers', asyncRoute(async (req, res) => {
   const { name, baseUrl } = req.body ?? {};
   if (![name, baseUrl].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'Provider name and base URL are required.' });
@@ -269,9 +276,9 @@ app.post('/api/providers', async (req, res) => {
   store.providers.push(provider);
   await saveStore();
   res.status(201).json({ provider: publicProvider(provider) });
-});
+}));
 
-app.put('/api/providers/reorder', async (req, res) => {
+app.put('/api/providers/reorder', asyncRoute(async (req, res) => {
   const ids = req.body?.providerIds;
   if (!Array.isArray(ids) || ids.length !== store.providers.length || new Set(ids).size !== store.providers.length || ids.some((id: unknown) => typeof id !== 'string' || !store.providers.some((provider) => provider.id === id))) {
     return res.status(400).json({ error: 'Provider order must include every configured provider exactly once.' });
@@ -280,10 +287,10 @@ app.put('/api/providers/reorder', async (req, res) => {
   store.providers = (ids as string[]).map((id) => byId.get(id)!);
   await saveStore();
   res.json({ providers: store.providers.map(publicProvider) });
-});
+}));
 
-app.put('/api/providers/:id', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.put('/api/providers/:id', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const { name, baseUrl, enabled, selectedModels, chatModels, imageModels } = req.body ?? {};
   if (name !== undefined && (typeof name !== 'string' || !name.trim())) return res.status(400).json({ error: 'Provider name cannot be empty.' });
@@ -330,19 +337,19 @@ app.put('/api/providers/:id', async (req, res) => {
   else if (selectedModels !== undefined) provider.imageModels = provider.imageModels.filter((model) => provider.selectedModels.includes(model));
   await saveStore();
   res.json({ provider: publicProvider(provider) });
-});
+}));
 
-app.delete('/api/providers/:id', async (req, res) => {
+app.delete('/api/providers/:id', asyncRoute(async (req, res) => {
   const before = store.providers.length;
-  store.providers = store.providers.filter((item) => item.id !== req.params.id);
+  store.providers = store.providers.filter((item) => item.id !== String(req.params.id));
   if (store.providers.length === before) return res.status(404).json({ error: 'Provider not found.' });
-  preferredKeys.delete(req.params.id);
+  preferredKeys.delete(String(req.params.id));
   await saveStore();
   res.status(204).end();
-});
+}));
 
-app.post('/api/providers/:id/keys', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.post('/api/providers/:id/keys', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const keys = req.body?.keys;
   if (!Array.isArray(keys)) return res.status(400).json({ error: 'Provide API keys as a list.' });
@@ -351,10 +358,10 @@ app.post('/api/providers/:id/keys', async (req, res) => {
   provider.keys.push(...normalized);
   await saveStore();
   res.status(201).json({ provider: publicProvider(provider) });
-});
+}));
 
-app.put('/api/providers/:id/keys/order', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.put('/api/providers/:id/keys/order', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const order = req.body?.order;
   if (!Array.isArray(order) || order.length !== provider.keys.length || new Set(order).size !== provider.keys.length || order.some((index: unknown) => !Number.isInteger(index) || (index as number) < 0 || (index as number) >= provider.keys.length)) {
@@ -363,10 +370,10 @@ app.put('/api/providers/:id/keys/order', async (req, res) => {
   provider.keys = (order as number[]).map((index) => provider.keys[index]);
   await saveStore();
   res.json({ provider: publicProvider(provider) });
-});
+}));
 
-app.post('/api/providers/:id/keys/:index/test', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.post('/api/providers/:id/keys/:index/test', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const index = Number(req.params.index);
   if (!Number.isInteger(index) || index < 0 || index >= provider.keys.length) return res.status(404).json({ error: 'API key not found.' });
@@ -381,20 +388,20 @@ app.post('/api/providers/:id/keys/:index/test', async (req, res) => {
   } catch (error) {
     return res.json({ ok: false, message: networkFailure(error), durationMs: Date.now() - started });
   }
-});
+}));
 
-app.delete('/api/providers/:id/keys/:index', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.delete('/api/providers/:id/keys/:index', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const index = Number(req.params.index);
   if (!Number.isInteger(index) || index < 0 || index >= provider.keys.length) return res.status(404).json({ error: 'API key not found.' });
   provider.keys.splice(index, 1);
   await saveStore();
   res.json({ provider: publicProvider(provider) });
-});
+}));
 
-app.get('/api/providers/:id/models', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.get('/api/providers/:id/models', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   const forceRefresh = req.query.refresh === '1';
   if (!forceRefresh && provider.availableModels.length) {
@@ -425,10 +432,10 @@ app.get('/api/providers/:id/models', async (req, res) => {
     }
   }
   res.status(502).json({ error: lastError });
-});
+}));
 
-app.post('/api/providers/:id/test', async (req, res) => {
-  const provider = providerById(req.params.id);
+app.post('/api/providers/:id/test', asyncRoute(async (req, res) => {
+  const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
   if (!provider.keys.length) return res.status(400).json({ error: 'Add an API key before testing this provider.' });
   const start = Date.now();
@@ -446,11 +453,11 @@ app.post('/api/providers/:id/test', async (req, res) => {
     }
   }
   res.status(502).json({ ok: false, error: lastError, durationMs: Date.now() - start });
-});
+}));
 
 app.get('/api/activity', (_req, res) => res.json({ activity: store.activity }));
 
-app.get('/api/reports', async (req, res) => {
+app.get('/api/reports', asyncRoute(async (req, res) => {
   const period = ['day', 'week', 'month', 'lifetime'].includes(String(req.query.period)) ? String(req.query.period) : 'day';
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
   const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -531,7 +538,7 @@ app.get('/api/reports', async (req, res) => {
   } catch {
     res.status(500).json({ error: 'Could not read local request reports.' });
   }
-});
+}));
 
 app.get('/v1/models', (_req, res) => {
   const groups = new Map<string, ModelRoute[]>();
@@ -553,7 +560,7 @@ app.get('/v1/models', (_req, res) => {
   res.json({ object: 'list', data });
 });
 
-app.post('/v1/chat/completions', async (req: Request, res: Response) => {
+app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) => {
   const requestStarted = Date.now();
   const requestId = randomUUID();
   const requestedModel = req.body?.model;
@@ -641,16 +648,23 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
               } catch { /* Ignore non-JSON SSE comments and partial events. */ }
             }
           };
-          res.on('close', () => void reader.cancel());
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            const bytes = Buffer.from(value);
-            collectUsage(decoder.decode(bytes, { stream: true }));
-            if (res.destroyed) { await reader.cancel(); break; }
-            if (!res.write(bytes)) await new Promise<void>((resolve) => res.once('drain', resolve));
+          const cancelReader = () => {
+            try { void reader.cancel().catch(() => undefined); } catch { /* Cancellation is best-effort after disconnect/timeout. */ }
+          };
+          res.once('close', cancelReader);
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const bytes = Buffer.from(value);
+              collectUsage(decoder.decode(bytes, { stream: true }));
+              if (res.destroyed) { await reader.cancel(); break; }
+              if (!res.write(bytes)) await new Promise<void>((resolve) => res.once('drain', resolve));
+            }
+            collectUsage(decoder.decode(), true);
+          } finally {
+            res.off('close', cancelReader);
           }
-          collectUsage(decoder.decode(), true);
           if (res.destroyed) {
             recordAttempt(provider, index, 'failed', 'Client disconnected before completion', Date.now() - attemptStarted);
             await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
@@ -692,10 +706,10 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   }
   await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
   return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
-});
+}));
 
 
-app.post('/v1/images/generations', async (req: Request, res: Response) => {
+app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response) => {
   const requestStarted = Date.now();
   const requestId = randomUUID();
   const requestedModel = req.body?.model;
@@ -768,15 +782,18 @@ app.post('/v1/images/generations', async (req: Request, res: Response) => {
   }
   await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
   return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
-});
+}));
 
 const webRoot = path.join(projectRoot, 'dist');
 app.use(express.static(webRoot));
 app.get('*', (_req, res) => res.sendFile(path.join(webRoot, 'index.html')));
 
-app.use((error: unknown, _req: Request, res: Response, _next: (error?: unknown) => void) => {
-  const message = error instanceof Error ? error.message : 'Unexpected server error.';
-  res.status(400).json({ error: message });
+app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent || res.destroyed) return res.destroy();
+  const candidateStatus = (error as { status?: unknown })?.status;
+  const status = typeof candidateStatus === 'number' && candidateStatus >= 400 && candidateStatus < 600 ? candidateStatus : 500;
+  const message = status < 500 && error instanceof Error ? error.message : 'Unexpected local gateway error.';
+  res.status(status).json({ error: message });
 });
 
 const port = Number(process.env.PORT || 8787);
