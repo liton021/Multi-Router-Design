@@ -60,11 +60,18 @@ const emptyStore = (): Store => ({ providers: [], activity: [] });
 let store: Store = emptyStore();
 let writeQueue = Promise.resolve();
 const preferredKeys = new Map<string, string>();
+const MAX_UPSTREAM_ATTEMPTS = 30;
 function orderedKeyIndexes(provider: Provider) {
   if (!provider.keys.length) return [];
   const preferred = preferredKeys.get(provider.id);
-  const start = preferred ? Math.max(0, provider.keys.indexOf(preferred)) : 0;
+  const preferredIndex = preferred ? provider.keys.indexOf(preferred) : -1;
+  const start = preferredIndex >= 0 ? preferredIndex : 0;
   return Array.from({ length: provider.keys.length }, (_, offset) => (start + offset) % provider.keys.length);
+}
+function keyAttemptPlan(routes: ModelRoute[]) {
+  return routes.flatMap((route) => orderedKeyIndexes(route.provider).map((keyIndex) => ({
+    route, keyIndex, key: route.provider.keys[keyIndex],
+  })));
 }
 
 async function saveStore() {
@@ -607,117 +614,113 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
     await persistOutcome('failed', 404, undefined, message);
     return res.status(404).json({ error: { message, type: 'model_not_found' } });
   }
-  let finalStatus = 502;
-  let finalMessage = 'All configured routes failed.';
-  for (const route of candidates) {
+  let finalMessage = 'All upstream attempts failed.';
+  const attemptPlan = keyAttemptPlan(candidates);
+  for (let attemptNumber = 0; attemptNumber < MAX_UPSTREAM_ATTEMPTS; attemptNumber += 1) {
+    const { route, keyIndex: index, key } = attemptPlan[attemptNumber % attemptPlan.length];
     const provider = route.provider;
-    for (const index of orderedKeyIndexes(provider)) {
-      const key = provider.keys[index];
-      const attemptStarted = Date.now();
-      try {
-        const upstream = await fetch(endpoint(provider.baseUrl, 'chat/completions'), {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
-          },
-          body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
-        });
-        if (!upstream.ok) {
-          finalStatus = upstream.status;
-          const body = await upstream.text();
-          finalMessage = `Upstream returned HTTP ${upstream.status}.`;
-          recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
-          if (isRetryable(upstream.status)) continue;
-          await persistOutcome('failed', upstream.status, provider.name, finalMessage);
-          return res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(body);
-        }
-        const contentType = upstream.headers.get('content-type') || 'application/json';
-        res.status(upstream.status).set('content-type', contentType);
-        if (!upstream.body) {
-          recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
-          finalProvider = provider.name;
-          await persistOutcome('success', upstream.status, finalProvider);
-          return res.end();
-        }
-        if (req.body?.stream) {
-          const reader = upstream.body.getReader();
-          const decoder = new TextDecoder();
-          let pending = '';
-          const collectUsage = (chunk: string, final = false) => {
-            pending += chunk;
-            const lines = pending.split('\n');
-            pending = final ? '' : lines.pop() ?? '';
-            if (final && lines.length === 0 && pending) lines.push(pending);
-            for (const line of lines) {
-              const value = line.trim().replace(/^data:\s*/, '');
-              if (!value || value === '[DONE]') continue;
-              try {
-                const usage = usageCounts(JSON.parse(value));
-                if (usage.inputTokens !== undefined) inputTokens = usage.inputTokens;
-                if (usage.outputTokens !== undefined) outputTokens = usage.outputTokens;
-              } catch { /* Ignore non-JSON SSE comments and partial events. */ }
-            }
-          };
-          const cancelReader = () => {
-            try { void reader.cancel().catch(() => undefined); } catch { /* Cancellation is best-effort after disconnect. */ }
-          };
-          res.once('close', cancelReader);
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              const bytes = Buffer.from(value);
-              collectUsage(decoder.decode(bytes, { stream: true }));
-              if (res.destroyed) { await reader.cancel(); break; }
-              if (!res.write(bytes)) await new Promise<void>((resolve) => res.once('drain', resolve));
-            }
-            collectUsage(decoder.decode(), true);
-          } finally {
-            res.off('close', cancelReader);
+    const attemptStarted = Date.now();
+    try {
+      const upstream = await fetch(endpoint(provider.baseUrl, 'chat/completions'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
+        },
+        body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
+      });
+      if (!upstream.ok) {
+        await upstream.text(); // Drain the failed response before trying another key/provider.
+        finalMessage = `Upstream returned HTTP ${upstream.status}.`;
+        recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+        continue;
+      }
+      const contentType = upstream.headers.get('content-type') || 'application/json';
+      res.status(upstream.status).set('content-type', contentType);
+      if (!upstream.body) {
+        recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
+        finalProvider = provider.name;
+        await persistOutcome('success', upstream.status, finalProvider);
+        return res.end();
+      }
+      if (req.body?.stream) {
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        const collectUsage = (chunk: string, final = false) => {
+          pending += chunk;
+          const lines = pending.split('\n');
+          pending = final ? '' : lines.pop() ?? '';
+          if (final && lines.length === 0 && pending) lines.push(pending);
+          for (const line of lines) {
+            const value = line.trim().replace(/^data:\s*/, '');
+            if (!value || value === '[DONE]') continue;
+            try {
+              const usage = usageCounts(JSON.parse(value));
+              if (usage.inputTokens !== undefined) inputTokens = usage.inputTokens;
+              if (usage.outputTokens !== undefined) outputTokens = usage.outputTokens;
+            } catch { /* Ignore non-JSON SSE comments and partial events. */ }
           }
-          if (res.destroyed) {
-            recordAttempt(provider, index, 'failed', 'Client disconnected before completion', Date.now() - attemptStarted);
-            await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
-            return;
+        };
+        const cancelReader = () => {
+          try { void reader.cancel().catch(() => undefined); } catch { /* Cancellation is best-effort after disconnect. */ }
+        };
+        res.once('close', cancelReader);
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const bytes = Buffer.from(value);
+            collectUsage(decoder.decode(bytes, { stream: true }));
+            if (res.destroyed) { await reader.cancel(); break; }
+            if (!res.write(bytes)) await new Promise<void>((resolve) => res.once('drain', resolve));
           }
-          recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
-          finalProvider = provider.name;
-          await persistOutcome('success', upstream.status, finalProvider);
-          return res.end();
+          collectUsage(decoder.decode(), true);
+        } finally {
+          res.off('close', cancelReader);
         }
-        const body = await upstream.text();
-        let parsed: unknown;
-        try { parsed = JSON.parse(body); }
-        catch { parsed = undefined; }
-        if (parsed !== undefined) {
-          const usage = usageCounts(parsed);
-          inputTokens = usage.inputTokens; outputTokens = usage.outputTokens;
+        if (res.destroyed) {
+          recordAttempt(provider, index, 'failed', 'Client disconnected before completion', Date.now() - attemptStarted);
+          await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+          return;
         }
         recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
         finalProvider = provider.name;
         await persistOutcome('success', upstream.status, finalProvider);
-        if (parsed !== undefined) return res.json(parsed);
-        return res.status(upstream.status).type(contentType).send(body);
-      } catch (error) {
-        finalStatus = 502;
-        finalMessage = networkFailure(error);
-        recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
-        if (res.destroyed) {
-          await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
-          return;
-        }
-        if (res.headersSent) {
-          await persistOutcome('failed', finalStatus, provider.name, finalMessage);
-          res.destroy();
-          return;
-        }
+        return res.end();
+      }
+      const body = await upstream.text();
+      let parsed: unknown;
+      try { parsed = JSON.parse(body); }
+      catch { parsed = undefined; }
+      if (parsed !== undefined) {
+        const usage = usageCounts(parsed);
+        inputTokens = usage.inputTokens; outputTokens = usage.outputTokens;
+      }
+      recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
+      finalProvider = provider.name;
+      await persistOutcome('success', upstream.status, finalProvider);
+      if (parsed !== undefined) return res.json(parsed);
+      return res.status(upstream.status).type(contentType).send(body);
+    } catch (error) {
+      finalMessage = networkFailure(error);
+      recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
+      if (res.destroyed) {
+        await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+        return;
+      }
+      if (res.headersSent) {
+        // A live stream has already reached the caller; switching providers would duplicate partial output.
+        await persistOutcome('failed', 502, provider.name, finalMessage);
+        res.destroy();
+        return;
       }
     }
   }
-  await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
-  return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
+  finalMessage = `No API key returned a successful response after ${reportAttempts.length} upstream attempts. Last failure: ${finalMessage}`;
+  await persistOutcome('failed', 502, finalProvider, finalMessage);
+  return res.status(502).json({ error: { message: finalMessage, type: 'upstream_error', code: 'all_upstreams_failed' } });
 }));
 
 
@@ -753,47 +756,47 @@ app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response
     await persistOutcome('failed', 404, undefined, message);
     return res.status(404).json({ error: { message, type: 'model_not_found' } });
   }
-  let finalStatus = 502;
-  let finalMessage = 'All image-generation routes failed.';
-  for (const route of candidates) {
+  let finalMessage = 'All upstream attempts failed.';
+  const attemptPlan = keyAttemptPlan(candidates);
+  for (let attemptNumber = 0; attemptNumber < MAX_UPSTREAM_ATTEMPTS; attemptNumber += 1) {
+    const { route, keyIndex: index, key } = attemptPlan[attemptNumber % attemptPlan.length];
     const provider = route.provider;
-    for (const index of orderedKeyIndexes(provider)) {
-      const attemptStarted = Date.now();
-      try {
-        const upstream = await fetch(endpoint(provider.baseUrl, 'images/generations'), {
-          method: 'POST', headers: {
-            Authorization: `Bearer ${provider.keys[index]}`,
-            'Content-Type': 'application/json',
-            ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
-          }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
-        });
-        if (!upstream.ok) {
-          finalStatus = upstream.status;
-          const body = await upstream.text();
-          finalMessage = `Image provider returned HTTP ${upstream.status}.`;
-          recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
-          if (isRetryable(upstream.status)) continue;
-          await persistOutcome('failed', upstream.status, provider.name, finalMessage);
-          return res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(body);
-        }
-        const contentType = upstream.headers.get('content-type') || 'application/json';
-        const body = await upstream.text();
-        let parsed: any;
-        try { parsed = JSON.parse(body); } catch { parsed = undefined; }
-        if (Array.isArray(parsed?.data)) imageCount = parsed.data.length;
-        recordAttempt(provider, index, 'success', 'Image generation completed', Date.now() - attemptStarted);
-        await persistOutcome('success', upstream.status, finalProvider);
-        if (parsed !== undefined) return res.status(upstream.status).json(parsed);
-        return res.status(upstream.status).type(contentType).send(body);
-      } catch (error) {
-        finalStatus = 502;
-        finalMessage = networkFailure(error);
-        recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
+    const attemptStarted = Date.now();
+    try {
+      const upstream = await fetch(endpoint(provider.baseUrl, 'images/generations'), {
+        method: 'POST', headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
+        }, body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
+      });
+      if (!upstream.ok) {
+        await upstream.text(); // Drain the failed response before trying another key/provider.
+        finalMessage = `Image provider returned HTTP ${upstream.status}.`;
+        recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+        continue;
+      }
+      const contentType = upstream.headers.get('content-type') || 'application/json';
+      const body = await upstream.text();
+      let parsed: any;
+      try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+      if (Array.isArray(parsed?.data)) imageCount = parsed.data.length;
+      recordAttempt(provider, index, 'success', 'Image generation completed', Date.now() - attemptStarted);
+      await persistOutcome('success', upstream.status, finalProvider);
+      if (parsed !== undefined) return res.status(upstream.status).json(parsed);
+      return res.status(upstream.status).type(contentType).send(body);
+    } catch (error) {
+      finalMessage = networkFailure(error);
+      recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
+      if (res.destroyed) {
+        await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+        return;
       }
     }
   }
-  await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
-  return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
+  finalMessage = `No API key returned a successful response after ${reportAttempts.length} upstream attempts. Last failure: ${finalMessage}`;
+  await persistOutcome('failed', 502, finalProvider, finalMessage);
+  return res.status(502).json({ error: { message: finalMessage, type: 'upstream_error', code: 'all_upstreams_failed' } });
 }));
 
 const webRoot = path.join(projectRoot, 'dist');

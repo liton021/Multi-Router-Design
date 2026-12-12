@@ -55,6 +55,7 @@ Provider configuration and keys are written to `data/multi-router.json`, which i
 ## Current MVP boundaries
 
 - Generic OpenAI-compatible chat-completions upstreams; provider-specific API differences may need adapters.
-- Sequential failover; no health-based cooldown, load balancing, or per-provider rate accounting yet.
-- Retrying authentication, rate-limit, timeout, selected upstream, and server errors. Invalid client requests are not retried.
+- For chat and image-generation calls, the gateway cycles through every configured key/provider route for the same model, then repeats that cycle until a success or 30 failed upstream attempts. Exhaustion returns HTTP 502 with `all_upstreams_failed`; locally invalid requests are rejected without retries.
+- A silent upstream can still leave the current attempt pending indefinitely because the gateway imposes no timeout; the 30-attempt cap advances only after an attempt returns an HTTP failure or a network error. If a streaming chat response fails after bytes have reached the client, the gateway closes that stream rather than replaying partial output from another provider.
+- No health-based cooldown, load balancing, or per-provider rate accounting yet.
 - Local dashboard and file-backed storage; no hosted accounts or cloud sync.
