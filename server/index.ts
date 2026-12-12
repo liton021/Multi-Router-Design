@@ -8,9 +8,8 @@ type Provider = {
   id: string;
   name: string;
   baseUrl: string;
-  publicModel: string;
-  upstreamModel: string;
   keys: string[];
+  selectedModels: string[];
   enabled: boolean;
   createdAt: string;
 };
@@ -48,7 +47,12 @@ async function loadStore() {
   try {
     const loaded = JSON.parse(await readFile(storePath, 'utf8')) as Partial<Store>;
     store = {
-      providers: Array.isArray(loaded.providers) ? loaded.providers : [],
+      providers: Array.isArray(loaded.providers) ? loaded.providers.map((item: any) => ({
+        ...item,
+        keys: Array.isArray(item.keys) ? item.keys : [],
+        // Migrate configurations made before provider model selection existed.
+        selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
+      })) : [],
       activity: Array.isArray(loaded.activity) ? loaded.activity.slice(0, 60) : [],
     };
   } catch {
@@ -61,11 +65,10 @@ function publicProvider(provider: Provider) {
     id: provider.id,
     name: provider.name,
     baseUrl: provider.baseUrl,
-    publicModel: provider.publicModel,
-    upstreamModel: provider.upstreamModel,
     enabled: provider.enabled,
     keyCount: provider.keys.length,
     keyHints: provider.keys.map((key, index) => `Key ${index + 1} ····${key.slice(-4)}`),
+    selectedModels: provider.selectedModels,
     createdAt: provider.createdAt,
   };
 }
@@ -86,23 +89,26 @@ function endpoint(baseUrl: string, resource: string) {
 }
 
 function isRetryable(status: number) {
-  // Authentication, rate-limit, and upstream availability errors are route-specific;
-  // malformed requests (for example 400/422) should not be retried elsewhere.
   return status === 401 || status === 403 || status === 404 || status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+function providerById(id: string) {
+  return store.providers.find((item) => item.id === id);
 }
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/api/status', (_req, res) => {
+  const active = store.providers.filter((provider) => provider.enabled);
   res.json({
     ok: true,
     service: 'Multi-Router',
-    version: '0.1.0',
+    version: '0.2.0',
     providerCount: store.providers.length,
-    activeCount: store.providers.filter((provider) => provider.enabled).length,
+    activeCount: active.length,
     keyCount: store.providers.reduce((total, provider) => total + provider.keys.length, 0),
-    modelCount: new Set(store.providers.filter((provider) => provider.enabled).map((provider) => provider.publicModel)).size,
+    modelCount: new Set(active.filter((provider) => provider.keys.length > 0).flatMap((provider) => provider.selectedModels)).size,
     uptime: Math.floor(process.uptime()),
   });
 });
@@ -112,16 +118,17 @@ app.get('/api/providers', (_req, res) => {
 });
 
 app.post('/api/providers', async (req, res) => {
-  const { name, baseUrl, publicModel, upstreamModel, keys } = req.body ?? {};
-  if (![name, baseUrl, publicModel, upstreamModel].every((value) => typeof value === 'string' && value.trim())) {
-    return res.status(400).json({ error: 'Name, base URL, public model, and upstream model are required.' });
+  const { name, baseUrl } = req.body ?? {};
+  if (![name, baseUrl].every((value) => typeof value === 'string' && value.trim())) {
+    return res.status(400).json({ error: 'Provider name and base URL are required.' });
   }
-  const normalizedKeys = Array.isArray(keys) ? keys.map((key: unknown) => String(key).trim()).filter(Boolean) : [];
-  if (!normalizedKeys.length) return res.status(400).json({ error: 'Add at least one API key.' });
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(baseUrl.trim()); }
+  catch { return res.status(400).json({ error: 'Enter a valid provider base URL.' }); }
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) return res.status(400).json({ error: 'Base URL must use HTTP or HTTPS.' });
   const provider: Provider = {
-    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl),
-    publicModel: publicModel.trim(), upstreamModel: upstreamModel.trim(),
-    keys: normalizedKeys, enabled: true, createdAt: new Date().toISOString(),
+    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), keys: [],
+    selectedModels: [], enabled: true, createdAt: new Date().toISOString(),
   };
   store.providers.push(provider);
   await saveStore();
@@ -129,25 +136,24 @@ app.post('/api/providers', async (req, res) => {
 });
 
 app.put('/api/providers/:id', async (req, res) => {
-  const provider = store.providers.find((item) => item.id === req.params.id);
+  const provider = providerById(req.params.id);
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
-  const { name, baseUrl, publicModel, upstreamModel, enabled, keys } = req.body ?? {};
-  for (const [field, value] of Object.entries({ name, baseUrl, publicModel, upstreamModel })) {
-    if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
-      return res.status(400).json({ error: `${field} cannot be empty.` });
-    }
+  const { name, baseUrl, enabled, selectedModels } = req.body ?? {};
+  if (name !== undefined && (typeof name !== 'string' || !name.trim())) return res.status(400).json({ error: 'Provider name cannot be empty.' });
+  if (baseUrl !== undefined) {
+    if (typeof baseUrl !== 'string' || !baseUrl.trim()) return res.status(400).json({ error: 'Base URL cannot be empty.' });
+    try {
+      const parsedUrl = new URL(baseUrl.trim());
+      if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('invalid protocol');
+    } catch { return res.status(400).json({ error: 'Enter a valid HTTP or HTTPS base URL.' }); }
+  }
+  if (selectedModels !== undefined && (!Array.isArray(selectedModels) || selectedModels.some((model: unknown) => typeof model !== 'string'))) {
+    return res.status(400).json({ error: 'Selected models must be a list of model IDs.' });
   }
   if (name !== undefined) provider.name = name.trim();
   if (baseUrl !== undefined) provider.baseUrl = cleanBaseUrl(baseUrl);
-  if (publicModel !== undefined) provider.publicModel = publicModel.trim();
-  if (upstreamModel !== undefined) provider.upstreamModel = upstreamModel.trim();
   if (typeof enabled === 'boolean') provider.enabled = enabled;
-  if (keys !== undefined) {
-    if (!Array.isArray(keys)) return res.status(400).json({ error: 'Keys must be a list.' });
-    const normalizedKeys = keys.map((key: unknown) => String(key).trim()).filter(Boolean);
-    if (!normalizedKeys.length) return res.status(400).json({ error: 'At least one API key is required.' });
-    provider.keys = normalizedKeys;
-  }
+  if (selectedModels !== undefined) provider.selectedModels = [...new Set(selectedModels as string[])];
   await saveStore();
   res.json({ provider: publicProvider(provider) });
 });
@@ -160,9 +166,59 @@ app.delete('/api/providers/:id', async (req, res) => {
   res.status(204).end();
 });
 
-app.post('/api/providers/:id/test', async (req, res) => {
-  const provider = store.providers.find((item) => item.id === req.params.id);
+app.post('/api/providers/:id/keys', async (req, res) => {
+  const provider = providerById(req.params.id);
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  const keys = req.body?.keys;
+  if (!Array.isArray(keys)) return res.status(400).json({ error: 'Provide API keys as a list.' });
+  const normalized = keys.map((key: unknown) => String(key).trim()).filter(Boolean);
+  if (!normalized.length) return res.status(400).json({ error: 'Paste at least one API key.' });
+  provider.keys.push(...normalized);
+  await saveStore();
+  res.status(201).json({ provider: publicProvider(provider) });
+});
+
+app.delete('/api/providers/:id/keys/:index', async (req, res) => {
+  const provider = providerById(req.params.id);
+  if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  const index = Number(req.params.index);
+  if (!Number.isInteger(index) || index < 0 || index >= provider.keys.length) return res.status(404).json({ error: 'API key not found.' });
+  provider.keys.splice(index, 1);
+  await saveStore();
+  res.json({ provider: publicProvider(provider) });
+});
+
+app.get('/api/providers/:id/models', async (req, res) => {
+  const provider = providerById(req.params.id);
+  if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  if (!provider.keys.length) return res.status(400).json({ error: 'Add an API key before loading this provider’s models.' });
+  let lastError = 'Could not load models from this provider.';
+  for (const key of provider.keys) {
+    try {
+      const upstream = await fetch(endpoint(provider.baseUrl, 'models'), {
+        headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000),
+      });
+      if (upstream.ok) {
+        const payload = await upstream.json() as { data?: Array<{ id?: unknown }> };
+        const models = Array.isArray(payload.data)
+          ? [...new Set(payload.data.map((model) => model.id).filter((id): id is string => typeof id === 'string' && Boolean(id.trim())))].sort((a, b) => a.localeCompare(b))
+          : [];
+        if (!models.length) return res.status(502).json({ error: 'The provider returned no model IDs in its /models response.' });
+        return res.json({ models });
+      }
+      lastError = `Provider returned HTTP ${upstream.status} while listing models.`;
+      if (!isRetryable(upstream.status)) break;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : lastError;
+    }
+  }
+  res.status(502).json({ error: lastError });
+});
+
+app.post('/api/providers/:id/test', async (req, res) => {
+  const provider = providerById(req.params.id);
+  if (!provider) return res.status(404).json({ error: 'Provider not found.' });
+  if (!provider.keys.length) return res.status(400).json({ error: 'Add an API key before testing this provider.' });
   const start = Date.now();
   let lastError = 'Could not connect to provider.';
   for (const key of provider.keys) {
@@ -183,7 +239,7 @@ app.post('/api/providers/:id/test', async (req, res) => {
 app.get('/api/activity', (_req, res) => res.json({ activity: store.activity }));
 
 app.get('/v1/models', (_req, res) => {
-  const models = [...new Set(store.providers.filter((item) => item.enabled).map((item) => item.publicModel))];
+  const models = [...new Set(store.providers.filter((item) => item.enabled && item.keys.length > 0).flatMap((item) => item.selectedModels))];
   res.json({ object: 'list', data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'multi-router' })) });
 });
 
@@ -192,7 +248,7 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
     return res.status(400).json({ error: { message: 'A model is required.', type: 'invalid_request_error' } });
   }
-  const candidates = store.providers.filter((provider) => provider.enabled && provider.publicModel === requestedModel);
+  const candidates = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0 && provider.selectedModels.includes(requestedModel));
   if (!candidates.length) {
     return res.status(404).json({ error: { message: `No active route is configured for model "${requestedModel}".`, type: 'model_not_found' } });
   }
@@ -203,7 +259,6 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
     for (let index = 0; index < provider.keys.length; index += 1) {
       const key = provider.keys[index];
       try {
-        const upstreamBody = { ...req.body, model: provider.upstreamModel };
         const upstream = await fetch(endpoint(provider.baseUrl, 'chat/completions'), {
           method: 'POST',
           headers: {
@@ -211,7 +266,7 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
             'Content-Type': 'application/json',
             ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
           },
-          body: JSON.stringify(upstreamBody),
+          body: JSON.stringify(req.body),
           signal: AbortSignal.timeout(120000),
         });
         if (!upstream.ok) {
@@ -239,7 +294,6 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
         const body = await upstream.text();
         try {
           const parsed = JSON.parse(body);
-          if (parsed && typeof parsed === 'object' && 'model' in parsed) parsed.model = requestedModel;
           return res.json(parsed);
         } catch {
           return res.status(upstream.status).type(contentType).send(body);

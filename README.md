@@ -16,17 +16,16 @@ Open **http://127.0.0.1:8787** on the same device. The production server binds t
 
 For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serves the dashboard and proxies API requests to the local Node server.
 
-## First route
+## Connect a provider and choose models
 
-In the dashboard, add an upstream with:
+1. Open **Providers** and add a provider with only a **name** and **OpenAI-compatible API base URL** (for example, `https://api.example.com/v1`).
+2. Add one or more API keys on that provider's detail page. Keys can be entered one per line; they are tried in order if a request fails.
+3. Open **Models** in the sidebar, choose a provider, and load its model catalog. Search the model IDs and check only the models you want clients to access. Save the selection.
+4. Only checked model IDs are returned from `GET /v1/models` and accepted by the unified chat endpoint. Selecting the same model ID on multiple providers creates an ordered failover route for that model.
 
-- **Provider name** — a label you recognize.
-- **API base URL** — the provider's OpenAI-compatible API root (for example, `https://api.example.com/v1`).
-- **Public model name** — the model alias your clients send, such as `quick-chat`.
-- **Upstream model** — the model identifier that provider expects.
-- **API keys** — one or more keys, one per line or comma-separated.
+Each dashboard section has a direct URL: `/`, `/provider`, `/models`, `/api-access`, `/activity`; an individual provider uses `/provider/<provider-id>`. These routes can be opened directly or bookmarked.
 
-You can configure multiple provider entries with the same public model alias. They become an ordered failover route. Within an entry, keys are tried in the order entered. The dashboard never returns complete saved keys; it shows only the last four characters as a local hint.
+Provider keys are not returned to the browser after saving. The dashboard shows only the last four characters as a local key-slot hint.
 
 ## Client configuration
 
@@ -41,7 +40,7 @@ Example:
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H 'Authorization: Bearer local-gateway' \
   -H 'Content-Type: application/json' \
-  -d '{"model":"quick-chat","messages":[{"role":"user","content":"Hello!"}]}'
+  -d '{"model":"provider-model-id-you-enabled","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
 The client-side bearer value is currently ignored; upstream API keys are selected and applied by the gateway. Authentication for clients is a planned hardening step before using this outside a trusted local device.
