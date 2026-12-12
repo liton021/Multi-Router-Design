@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Boxes, Check, CheckCircle2,
+  Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BarChart3, Boxes, Check, CheckCircle2,
   ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
   Gauge, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
-  RefreshCw, Route, Search, Settings2, ShieldCheck, Sparkles, Terminal,
+  MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal,
   Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 
@@ -16,15 +16,26 @@ type Activity = {
 };
 type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
 type Status = { ok: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
-type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Activity';
+type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
+type RequestReport = { id: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
+type ReportPeriod = 'day' | 'week' | 'month' | 'lifetime';
+type ReportData = {
+  period: ReportPeriod; summary: { requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number; usageRecords: number; unknownUsageRecords: number; averageDurationMs: number };
+  series: Array<{ key: string; label: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
+  providers: Array<{ provider: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
+  models: Array<{ model: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
+  records: RequestReport[]; offset: number; limit: number; hasMore: boolean; total: number;
+};
+type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Reports' | 'Chat' | 'Activity';
 type Draft = { id?: string; name: string; baseUrl: string };
 
 const pagePaths: Record<Exclude<Page, 'API key detail' | 'Model detail'>, string> = {
-  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', 'API access': '/api-access', Activity: '/activity',
+  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
 };
 const navItems: { label: Exclude<Page, 'API key detail' | 'Model detail'>; icon: typeof LayoutDashboard }[] = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Providers', icon: Route },
   { label: 'API keys', icon: KeyRound }, { label: 'Models', icon: Boxes },
+  { label: 'Chat', icon: MessageSquareText }, { label: 'Reports', icon: BarChart3 },
   { label: 'API access', icon: Code2 }, { label: 'Activity', icon: ActivityIcon },
 ];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
@@ -124,6 +135,8 @@ export default function App() {
     : pathname === '/api-keys' ? 'API keys'
     : pathname === '/models' ? 'Models'
     : pathname === '/api-access' ? 'API access'
+    : pathname === '/reports' ? 'Reports'
+    : pathname === '/chat' ? 'Chat'
     : pathname === '/activity' ? 'Activity'
     : pathname === '/' ? 'Overview' : 'Overview';
   const filteredProviders = useMemo(() => providers.filter((provider) => `${provider.name} ${provider.baseUrl} ${provider.selectedModels.join(' ')}`.toLowerCase().includes(search.toLowerCase())), [providers, search]);
@@ -219,6 +232,8 @@ export default function App() {
         {page === 'Model detail' && detailProvider && <ProviderModels key={detailProvider.id} provider={detailProvider} allProviders={providers} onBack={() => navigate('/models')} onEdit={() => openEdit(detailProvider)} onManageKeys={() => navigate(`/api-keys/${detailProvider.id}`)} onUpdate={updateProviderState} onToast={setToast} />}
         {(page === 'Model detail' || page === 'API key detail') && !detailProvider && !loading && <div className="not-found panel"><div className="empty-icon"><Route size={19} /></div><h2>Provider not found</h2><p>This provider may have been removed or the link is incorrect.</p><button className="button button-secondary" onClick={() => navigate(page === 'API key detail' ? '/api-keys' : '/models')}>Back to {page === 'API key detail' ? 'API keys' : 'models'}</button></div>}
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
+        {page === 'Reports' && <ReportsPage />}
+        {page === 'Chat' && <ChatPage />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
     </main>
@@ -455,6 +470,91 @@ function ApiAccess({ gatewayUrl, providers, onCopy, copied, navigate }: { gatewa
     <aside className="access-aside"><div className="aside-card aside-security"><div className="aside-icon"><ShieldCheck size={18} /></div><h3>Local-first by default</h3><p>Your dashboard and credentials run on your device in Termux. No cloud account. No data collection.</p><div className="aside-line"><Check size={14} /> Keys stay on this device</div><div className="aside-line"><Check size={14} /> Only selected models are public</div><div className="aside-line"><Check size={14} /> Fail over automatically</div></div><div className="aside-card"><div className="aside-mini-heading"><span className="live-dot" />ROUTING STATUS</div><div className="routing-metric"><strong>{providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0).length}</strong><span>ready routes</span></div><div className="routing-metric"><strong>{modelNames.length}</strong><span>public models</span></div><div className="routing-progress"><span style={{ width: `${Math.min(modelNames.length * 25, 100)}%` }} /></div><button className="aside-action" onClick={() => navigate('/models')}>Manage models <ArrowRight size={14} /></button></div><div className="aside-tip"><div><Sparkles size={15} />TIP</div><p>Enable the same model ID from more than one provider to create an automatic failover route.</p></div></aside></div>
   </>;
 }
+function formatTokens(value: number | undefined) { return value === undefined ? '—' : new Intl.NumberFormat().format(value); }
+function ReportsPage() {
+  const [period, setPeriod] = useState<ReportPeriod>('day');
+  const [data, setData] = useState<ReportData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState('');
+  const load = useCallback(async (offset = 0, append = false) => {
+    if (append) setLoadingMore(true); else setLoading(true);
+    setError('');
+    try {
+      const result = await api<ReportData>(`/api/reports?period=${period}&limit=50&offset=${offset}`);
+      setData((current) => append && current ? { ...result, records: [...current.records, ...result.records] } : result);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load local reports.'); }
+    finally { setLoading(false); setLoadingMore(false); }
+  }, [period]);
+  useEffect(() => { setData(null); void load(); }, [load]);
+  const summary = data?.summary;
+  return <>
+    <PageHeading eyebrow="LOCAL USAGE ANALYTICS" title="Reports" subtitle="Request outcomes and provider-reported token usage, stored on this device." action={<button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} /> Refresh</button>} />
+    <div className="report-toolbar"><div className="report-periods" role="group" aria-label="Report time range">{([['day','24 hours'],['week','7 days'],['month','30 days'],['lifetime','Lifetime']] as const).map(([key,label]) => <button key={key} className={period === key ? 'selected' : ''} onClick={() => setPeriod(key)}>{label}</button>)}</div><span className="report-local-note"><ShieldCheck size={14} /> Prompts and responses are never included in these reports</span></div>
+    {error && <div className="notice notice-error"><TriangleAlert size={15} /><span>{error}</span><button onClick={() => void load()}>Retry</button></div>}
+    {loading && !data ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading local reports…</div> : <>
+      <div className="report-stat-grid">
+        <ReportStat icon={ActivityIcon} label="Gateway requests" value={formatTokens(summary?.requests)} note={`${summary?.successes ?? 0} successful · ${summary?.failures ?? 0} failed`} tone="violet" />
+        <ReportStat icon={CheckCircle2} label="Successful" value={formatTokens(summary?.successes)} note={summary?.requests ? `${Math.round((summary.successes / summary.requests) * 100)}% success rate` : 'No calls in this range'} tone="green" />
+        <ReportStat icon={Boxes} label="Input tokens" value={formatTokens(summary?.inputTokens)} note={`${formatTokens(summary?.usageRecords)} calls reported usage`} tone="blue" />
+        <ReportStat icon={MessageSquareText} label="Output tokens" value={formatTokens(summary?.outputTokens)} note={`${formatTokens(summary?.unknownUsageRecords)} calls had no usage data`} tone="amber" />
+        <ReportStat icon={Clock3} label="Avg. duration" value={`${formatTokens(summary?.averageDurationMs)} ms`} note="Includes upstream retries" tone="slate" />
+      </div>
+      <div className="report-chart-grid">
+        <ReportLineChart title={period === 'day' ? 'Requests by hour' : period === 'lifetime' ? 'Requests by month' : 'Requests by day'} series={data?.series ?? []} lines={[{key:'successes',label:'Success',color:'#34a878'},{key:'failures',label:'Failed',color:'#df776c'}]} />
+        <ReportLineChart title="Token usage" series={data?.series ?? []} lines={[{key:'inputTokens',label:'Input',color:'#6d59c5'},{key:'outputTokens',label:'Output',color:'#4a9bd5'}]} />
+      </div>
+      <div className="report-breakdown-grid">
+        <ReportBreakdown title="Providers" empty="No provider calls in this range" rows={data?.providers.map((row) => ({name:row.provider,requests:row.requests,successes:row.successes,failures:row.failures,inputTokens:row.inputTokens,outputTokens:row.outputTokens})) ?? []} />
+        <ReportBreakdown title="Models" empty="No model calls in this range" rows={data?.models.map((row) => ({name:row.model,requests:row.requests,successes:row.successes,failures:row.failures,inputTokens:row.inputTokens,outputTokens:row.outputTokens})) ?? []} />
+      </div>
+      <section className="panel report-records-panel"><div className="report-section-heading"><div><h2>Request history</h2><p>{data?.total ?? 0} gateway request{data?.total === 1 ? '' : 's'} in this range · individual route attempts are expandable</p></div><span className="report-local-badge"><LockKeyhole size={13} /> Local only</span></div>
+        {!data?.records.length ? <div className="report-empty"><div className="empty-icon"><BarChart3 size={18} /></div><strong>No requests recorded for this range</strong><span>Calls through /v1/chat/completions will appear here, including failures.</span></div> : <div className="report-record-list">{data.records.map((record) => <ReportRecordRow key={record.id} record={record} />)}</div>}
+        {data?.hasMore && <button className="button button-secondary report-load-more" disabled={loadingMore} onClick={() => void load(data.records.length, true)}>{loadingMore ? <LoaderCircle size={15} className="spin" /> : <ArrowDown size={15} />}{loadingMore ? 'Loading…' : 'Load older requests'}</button>}
+      </section>
+      <div className="report-footnote"><ShieldCheck size={15} /><span>Token counts come from provider usage fields when available. Some upstreams omit usage, especially for streamed responses; those requests are marked as unknown rather than counted as zero.</span></div>
+    </>}
+  </>;
+}
+function ReportStat({ icon: Icon, label, value, note, tone }: {icon: typeof ActivityIcon;label:string;value:string;note:string;tone:string}) {
+  return <div className="report-stat-card"><div className={`report-stat-icon ${tone}`}><Icon size={17}/></div><span>{label}</span><strong>{value}</strong><small>{note}</small></div>;
+}
+type ReportLine = {key:'successes'|'failures'|'inputTokens'|'outputTokens';label:string;color:string};
+function ReportLineChart({title,series,lines}:{title:string;series:ReportData['series'];lines:ReportLine[]}) {
+  const max=Math.max(1,...series.flatMap((point)=>lines.map((line)=>point[line.key])));
+  const x=(index:number)=>series.length<2?400:32+(index/(series.length-1))*736;
+  const y=(value:number)=>174-(value/max)*144;
+  const labelIndexes=new Set(series.length<=6?series.map((_,i)=>i):[0,Math.floor((series.length-1)/4),Math.floor((series.length-1)/2),Math.floor((series.length-1)*3/4),series.length-1]);
+  return <section className="panel report-chart-card"><div className="report-chart-heading"><h2>{title}</h2><div>{lines.map((line)=><span key={line.key}><i style={{background:line.color}}/>{line.label}</span>)}</div></div>{!series.length?<div className="chart-no-data">Waiting for requests</div>:<><svg className="report-chart-svg" viewBox="0 0 800 200" role="img" aria-label={title}>{[0,1,2,3].map((n)=><g key={n}><line x1="30" x2="775" y1={30+n*48} y2={30+n*48} stroke="#edf0f3"/><text x="4" y={34+n*48} fill="#9aa3ad" fontSize="10">{Math.round(max*(3-n)/3)}</text></g>)}{lines.map((line)=><polyline key={line.key} points={series.map((point,index)=>`${x(index)},${y(point[line.key])}`).join(' ')} fill="none" stroke={line.color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round"/>)}{lines.flatMap((line)=>series.map((point,index)=><circle key={`${line.key}-${index}`} cx={x(index)} cy={y(point[line.key])} r="3" fill={line.color}/>))}</svg><div className="report-chart-labels">{series.map((point,index)=>labelIndexes.has(index)?<span key={point.key}>{point.label}</span>:<span key={point.key}/>)}</div></>}</section>;
+}
+type BreakdownRow={name:string;requests:number;successes:number;failures:number;inputTokens:number;outputTokens:number};
+function ReportBreakdown({title,empty,rows}:{title:string;empty:string;rows:BreakdownRow[]}) {
+  return <section className="panel report-breakdown"><div className="report-section-heading"><div><h2>{title}</h2><p>Most active in selected range</p></div></div>{rows.length?<div className="breakdown-list">{rows.map((row)=><div className="breakdown-row" key={row.name}><div><strong title={row.name}>{row.name}</strong><span>{row.successes} ok · {row.failures} failed</span></div><b>{row.requests} req</b><small>{formatTokens(row.inputTokens)} in / {formatTokens(row.outputTokens)} out</small></div>)}</div>:<div className="breakdown-empty">{empty}</div>}</section>;
+}
+function ReportRecordRow({record}:{record:RequestReport}) {
+  return <details className="report-record"><summary><span className={`report-result ${record.result}`}>{record.result}</span><span className="report-record-model" title={record.model}>{record.model}</span><span className="report-record-provider">{record.provider ?? 'No route'}</span><span className="report-record-tokens">{formatTokens(record.inputTokens)} in · {formatTokens(record.outputTokens)} out</span><span className="report-record-time">{new Date(record.at).toLocaleString()}</span><span className="report-record-duration">{record.durationMs} ms</span></summary><div className="report-record-details">{record.error&&<p className="report-error-text">{record.error}{record.status?` · HTTP ${record.status}`:''}</p>}{record.attempts.length?<div className="report-attempts">{record.attempts.map((attempt,index)=><div key={`${record.id}-${index}`}><span className={`report-result ${attempt.result}`}>{attempt.result}</span><strong>{attempt.provider}</strong><span>Key slot {attempt.keyIndex} · {attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div>:<p>No upstream route attempt (invalid model or missing route).</p>}<small>Request ID: {record.id}</small></div></details>;
+}
+type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string};
+type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
+function ChatPage() {
+  const [models,setModels]=useState<ChatModel[]>([]);const [model,setModel]=useState('');const [messages,setMessages]=useState<ChatLine[]>([]);const [input,setInput]=useState('');const [loadingModels,setLoadingModels]=useState(true);const [sending,setSending]=useState(false);const [error,setError]=useState('');const [modelError,setModelError]=useState('');const endRef=useRef<HTMLDivElement>(null);
+  const loadModels=useCallback(async()=>{setLoadingModels(true);setModelError('');try{const result=await api<{data:ChatModel[]}>('/v1/models');setModels(result.data);setModel((current)=>result.data.some((item)=>item.id===current)?current:result.data[0]?.id??'');}catch(cause){setModelError(cause instanceof Error?cause.message:'Could not load gateway models.');}finally{setLoadingModels(false);}},[]);
+  useEffect(()=>{void loadModels();},[loadModels]);
+  useEffect(()=>{endRef.current?.scrollIntoView({behavior:'smooth',block:'end'});},[messages,sending]);
+  async function sendMessage(event?:React.FormEvent){event?.preventDefault();const prompt=input.trim();if(!prompt||!model||sending)return;const userLine:ChatLine={id:crypto.randomUUID(),role:'user',content:prompt};const history=[...messages,userLine];setMessages(history);setInput('');setError('');setSending(true);try{const response=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,messages:history.map(({role,content})=>({role,content})),stream:false})});const payload=await response.json().catch(()=>({}));if(!response.ok)throw new Error(payload.error?.message||payload.error||`Request failed (${response.status})`);const raw=payload.choices?.[0]?.message?.content;const content=typeof raw==='string'?raw:Array.isArray(raw)?raw.map((part:any)=>part.text??'').join(''):payload.choices?.[0]?.message?.tool_calls?JSON.stringify(payload.choices[0].message.tool_calls,null,2):'The provider returned an empty assistant message.';const usage=payload.usage?`${formatTokens(payload.usage.prompt_tokens??payload.usage.input_tokens)} input · ${formatTokens(payload.usage.completion_tokens??payload.usage.output_tokens)} output tokens`:undefined;setMessages((current)=>[...current,{id:crypto.randomUUID(),role:'assistant',content,usage}]);}catch(cause){setError(cause instanceof Error?cause.message:'Request failed. Check the model/provider connection.');}finally{setSending(false);}}
+  const selected=models.find((item)=>item.id===model);
+  return <><PageHeading eyebrow="LOCAL AI PLAYGROUND" title="Chat" subtitle="Test any exposed model through your local OpenAI-compatible gateway." action={<button className="button button-secondary" onClick={()=>{setMessages([]);setError('');}} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>}/>
+    <section className="panel chat-playground"><div className="chat-toolbar"><label><span>MODEL</span><select value={model} onChange={(event)=>setModel(event.target.value)} disabled={loadingModels||!models.length}>{models.map((item)=><option key={item.id} value={item.id}>{item.id}{item.provider?` · ${item.provider}`:item.owned_by==='multi-router'?' · pooled failover':''}</option>)}</select></label><button className="icon-button" aria-label="Refresh model list" onClick={()=>void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels?'spin':''}/></button>{selected&&<span className="chat-model-hint">{selected.provider?`Pinned to ${selected.provider}`:selected.owned_by==='multi-router'?'Provider failover pool':`Provider · ${selected.owned_by}`}</span>}</div>
+      {modelError&&<div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={()=>void loadModels()}>Retry</button></div>}
+      {!loadingModels&&!models.length&&!modelError&&<div className="chat-empty"><Boxes size={22}/><strong>No models available yet</strong><span>Connect a provider, add a key, and select at least one model first.</span></div>}
+      <div className="chat-messages">{messages.length===0&&!loadingModels&&models.length>0&&<div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={()=>setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message)=><article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role==='user'?'You':'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage&&<small>{message.usage}</small>}</article>)}{sending&&<article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Thinking…</div></article>}<div ref={endRef}/></div>
+      {error&&<div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
+      <form className="chat-composer" onSubmit={(event)=>void sendMessage(event)}><textarea value={input} onChange={(event)=>setInput(event.target.value)} onKeyDown={(event)=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void sendMessage();}}} placeholder={models.length?'Message your model…':'Select a model to start'} disabled={!model||sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim()||!model||sending}>{sending?<LoaderCircle size={16} className="spin"/>:<Send size={16}/>}Send</button></div></form>
+      <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts go to the selected upstream provider. They are not stored in local reports or activity logs.</span></div>
+    </section>
+  </>;
+}
+
 function ActivityPage({ activity }: { activity: Activity[] }) {
   const requests = groupRequests(activity);
   return <><PageHeading eyebrow="GATEWAY OBSERVABILITY" title="Activity" subtitle="Gateway requests are grouped here; open each row to see provider and key attempts." />

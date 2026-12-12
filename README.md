@@ -27,6 +27,8 @@ Each dashboard section has its own direct URL: `/`, `/provider`, `/api-keys`, `/
 
 Provider keys are not returned to the browser after saving. The dashboard shows only the last four characters as a local key-slot hint.
 
+The **Chat** page lets you test exposed models directly through the gateway. The **Reports** page keeps an append-only local history of chat-completion calls, including successes, failures, provider/key attempts, duration, and token usage when the upstream returns it. Reports can be filtered to the last 24 hours, 7 days, 30 days, or lifetime. Prompts and responses are not written to report files; token counts are marked unknown when an upstream omits usage.
+
 ## Client configuration
 
 Use `http://127.0.0.1:8787/v1` as the base URL in a local client. The gateway currently supports:

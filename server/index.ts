@@ -1,6 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,6 +28,11 @@ type Activity = {
 };
 type Store = { providers: Provider[]; activity: Activity[] };
 type ModelRoute = { id: string; upstreamModel: string; provider: Provider };
+type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
+type RequestReport = {
+  id: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number;
+  provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[];
+};
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -35,6 +40,7 @@ const isCompiled = path.basename(path.dirname(here)) === 'build';
 const projectRoot = path.resolve(here, isCompiled ? '../..' : '..');
 const dataDir = path.join(projectRoot, 'data');
 const storePath = path.join(dataDir, 'multi-router.json');
+const reportsPath = path.join(dataDir, 'request-reports.jsonl');
 const emptyStore = (): Store => ({ providers: [], activity: [] });
 let store: Store = emptyStore();
 let writeQueue = Promise.resolve();
@@ -46,6 +52,26 @@ async function saveStore() {
     await chmod(storePath, 0o600).catch(() => undefined);
   });
   return writeQueue;
+}
+let reportWriteQueue = Promise.resolve();
+async function saveReport(report: RequestReport) {
+  const write = reportWriteQueue.then(async () => {
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await appendFile(reportsPath, `${JSON.stringify(report)}\n`, { encoding: 'utf8', mode: 0o600 });
+    await chmod(reportsPath, 0o600).catch(() => undefined);
+  });
+  reportWriteQueue = write.catch(() => undefined);
+  return write;
+}
+function usageCounts(payload: any) {
+  const usage = payload?.usage;
+  if (!usage || typeof usage !== 'object') return {};
+  const input = usage.prompt_tokens ?? usage.input_tokens;
+  const output = usage.completion_tokens ?? usage.output_tokens;
+  return {
+    ...(Number.isFinite(input) && input >= 0 ? { inputTokens: input as number } : {}),
+    ...(Number.isFinite(output) && output >= 0 ? { outputTokens: output as number } : {}),
+  };
 }
 
 function modelAliasBase(value: string) {
@@ -390,6 +416,86 @@ app.post('/api/providers/:id/test', async (req, res) => {
 
 app.get('/api/activity', (_req, res) => res.json({ activity: store.activity }));
 
+app.get('/api/reports', async (req, res) => {
+  const period = ['day', 'week', 'month', 'lifetime'].includes(String(req.query.period)) ? String(req.query.period) : 'day';
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+  try {
+    const raw = await readFile(reportsPath, 'utf8').catch(() => '');
+    const all = raw.split('\n').filter(Boolean).flatMap((line) => {
+      try { return [JSON.parse(line) as RequestReport]; } catch { return []; }
+    });
+    const now = Date.now();
+    const windows: Record<string, number> = { day: 24 * 60 * 60_000, week: 7 * 24 * 60 * 60_000, month: 30 * 24 * 60 * 60_000 };
+    const since = period === 'lifetime' ? 0 : now - windows[period];
+    const filtered = all.filter((item) => Number.isFinite(Date.parse(item.at)) && Date.parse(item.at) >= since);
+    const newestFirst = [...filtered].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    const records = newestFirst.slice(offset, offset + limit);
+    const bucketMap = new Map<string, { key: string; label: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
+    const addBucket = (key: string, label: string) => {
+      if (!bucketMap.has(key)) bucketMap.set(key, { key, label, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 });
+    };
+    if (period === 'day') {
+      const start = Math.floor(now / 3_600_000) * 3_600_000 - 23 * 3_600_000;
+      for (let index = 0; index < 24; index += 1) {
+        const date = new Date(start + index * 3_600_000);
+        addBucket(String(date.getTime()), date.toLocaleTimeString([], { hour: 'numeric' }));
+      }
+    } else if (period === 'week' || period === 'month') {
+      const days = period === 'week' ? 7 : 30;
+      const start = new Date(now); start.setUTCHours(0, 0, 0, 0); start.setUTCDate(start.getUTCDate() - days + 1);
+      for (let index = 0; index < days; index += 1) {
+        const date = new Date(start); date.setUTCDate(start.getUTCDate() + index);
+        const key = date.toISOString().slice(0, 10);
+        addBucket(key, date.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC' }));
+      }
+    } else {
+      const earliest = filtered.reduce((min, item) => Math.min(min, Date.parse(item.at)), now);
+      const cursor = new Date(earliest); cursor.setUTCDate(1); cursor.setUTCHours(0, 0, 0, 0);
+      const end = new Date(now); end.setUTCDate(1); end.setUTCHours(0, 0, 0, 0);
+      while (cursor <= end) {
+        const key = cursor.toISOString().slice(0, 7);
+        addBucket(key, cursor.toLocaleDateString([], { month: 'short', year: '2-digit', timeZone: 'UTC' }));
+        cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+      }
+    }
+    let successes = 0; let failures = 0; let inputTokens = 0; let outputTokens = 0; let usageRecords = 0; let totalDuration = 0;
+    const providers = new Map<string, { provider: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
+    const models = new Map<string, { model: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>();
+    for (const item of filtered) {
+      if (item.result === 'success') successes += 1; else failures += 1;
+      totalDuration += Number.isFinite(item.durationMs) ? item.durationMs : 0;
+      const input = Number.isFinite(item.inputTokens) ? item.inputTokens! : 0;
+      const output = Number.isFinite(item.outputTokens) ? item.outputTokens! : 0;
+      if (item.inputTokens !== undefined || item.outputTokens !== undefined) usageRecords += 1;
+      inputTokens += input; outputTokens += output;
+      const date = new Date(item.at);
+      const key = period === 'day' ? String(Math.floor(date.getTime() / 3_600_000) * 3_600_000)
+        : period === 'lifetime' ? date.toISOString().slice(0, 7) : date.toISOString().slice(0, 10);
+      const bucket = bucketMap.get(key);
+      if (bucket) {
+        bucket.requests += 1;
+        if (item.result === 'success') bucket.successes += 1; else bucket.failures += 1;
+        bucket.inputTokens += input; bucket.outputTokens += output;
+      }
+      const providerName = item.provider || 'No provider';
+      const providerRow = providers.get(providerName) ?? { provider: providerName, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 };
+      providerRow.requests += 1; providerRow.successes += item.result === 'success' ? 1 : 0; providerRow.failures += item.result === 'failed' ? 1 : 0; providerRow.inputTokens += input; providerRow.outputTokens += output; providers.set(providerName, providerRow);
+      const modelName = item.model || '(no model)';
+      const modelRow = models.get(modelName) ?? { model: modelName, requests: 0, successes: 0, failures: 0, inputTokens: 0, outputTokens: 0 };
+      modelRow.requests += 1; modelRow.successes += item.result === 'success' ? 1 : 0; modelRow.failures += item.result === 'failed' ? 1 : 0; modelRow.inputTokens += input; modelRow.outputTokens += output; models.set(modelName, modelRow);
+    }
+    res.json({
+      period, summary: { requests: filtered.length, successes, failures, inputTokens, outputTokens, usageRecords, unknownUsageRecords: filtered.length - usageRecords, averageDurationMs: filtered.length ? Math.round(totalDuration / filtered.length) : 0 },
+      series: [...bucketMap.values()], providers: [...providers.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
+      models: [...models.values()].sort((a, b) => b.requests - a.requests).slice(0, 8),
+      records, offset, limit, hasMore: offset + records.length < newestFirst.length, total: newestFirst.length,
+    });
+  } catch {
+    res.status(500).json({ error: 'Could not read local request reports.' });
+  }
+});
+
 app.get('/v1/models', (_req, res) => {
   const routes = getModelRoutes();
   const counts = new Map<string, number>();
@@ -411,15 +517,38 @@ app.get('/v1/models', (_req, res) => {
 });
 
 app.post('/v1/chat/completions', async (req: Request, res: Response) => {
+  const requestStarted = Date.now();
+  const requestId = randomUUID();
   const requestedModel = req.body?.model;
+  const reportAttempts: ReportAttempt[] = [];
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let finalProvider: string | undefined;
+  const persistOutcome = async (result: 'success' | 'failed', status: number, provider?: string, error?: string) => {
+    const report: RequestReport = {
+      id: requestId, at: new Date().toISOString(), model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)',
+      result, status, durationMs: Date.now() - requestStarted,
+      ...(provider ? { provider } : {}), ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}), ...(error ? { error: error.slice(0, 240) } : {}),
+      attempts: [...reportAttempts],
+    };
+    try { await saveReport(report); } catch { console.error('Could not append a local request report.'); }
+  };
+  const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
+    reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
+    finalProvider = provider.name;
+    record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
+  };
   if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
+    await persistOutcome('failed', 400, undefined, 'A model is required.');
     return res.status(400).json({ error: { message: 'A model is required.', type: 'invalid_request_error' } });
   }
   const candidates = getModelRoutes().filter((route) => route.id === requestedModel);
   if (!candidates.length) {
-    return res.status(404).json({ error: { message: `No active route is configured for model "${requestedModel}".`, type: 'model_not_found' } });
+    const message = `No active route is configured for model "${requestedModel}".`;
+    await persistOutcome('failed', 404, undefined, message);
+    return res.status(404).json({ error: { message, type: 'model_not_found' } });
   }
-  const requestId = randomUUID();
   let finalStatus = 502;
   let finalMessage = 'All configured routes failed.';
   for (const route of candidates) {
@@ -442,47 +571,89 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
           finalStatus = upstream.status;
           const body = await upstream.text();
           finalMessage = `Upstream returned HTTP ${upstream.status}.`;
-          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `HTTP ${upstream.status} · key ${index + 1}`, durationMs: Date.now() - attemptStarted });
+          recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
           if (isRetryable(upstream.status)) continue;
+          await persistOutcome('failed', upstream.status, provider.name, finalMessage);
           return res.status(upstream.status).type(upstream.headers.get('content-type') || 'application/json').send(body);
         }
         const contentType = upstream.headers.get('content-type') || 'application/json';
         res.status(upstream.status).set('content-type', contentType);
         if (!upstream.body) {
-          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
+          recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
+          finalProvider = provider.name;
+          await persistOutcome('success', upstream.status, finalProvider);
           return res.end();
         }
         if (req.body?.stream) {
           const reader = upstream.body.getReader();
+          const decoder = new TextDecoder();
+          let pending = '';
+          const collectUsage = (chunk: string, final = false) => {
+            pending += chunk;
+            const lines = pending.split('\n');
+            pending = final ? '' : lines.pop() ?? '';
+            if (final && lines.length === 0 && pending) lines.push(pending);
+            for (const line of lines) {
+              const value = line.trim().replace(/^data:\s*/, '');
+              if (!value || value === '[DONE]') continue;
+              try {
+                const usage = usageCounts(JSON.parse(value));
+                if (usage.inputTokens !== undefined) inputTokens = usage.inputTokens;
+                if (usage.outputTokens !== undefined) outputTokens = usage.outputTokens;
+              } catch { /* Ignore non-JSON SSE comments and partial events. */ }
+            }
+          };
           res.on('close', () => void reader.cancel());
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            if (res.destroyed) { await reader.cancel(); return; }
-            if (!res.write(Buffer.from(value))) await new Promise<void>((resolve) => res.once('drain', resolve));
+            const bytes = Buffer.from(value);
+            collectUsage(decoder.decode(bytes, { stream: true }));
+            if (res.destroyed) { await reader.cancel(); break; }
+            if (!res.write(bytes)) await new Promise<void>((resolve) => res.once('drain', resolve));
           }
-          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
+          collectUsage(decoder.decode(), true);
+          if (res.destroyed) {
+            recordAttempt(provider, index, 'failed', 'Client disconnected before completion', Date.now() - attemptStarted);
+            await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+            return;
+          }
+          recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
+          finalProvider = provider.name;
+          await persistOutcome('success', upstream.status, finalProvider);
           return res.end();
         }
         const body = await upstream.text();
-        try {
-          const parsed = JSON.parse(body);
-          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
-          return res.json(parsed);
-        } catch {
-          record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'success', detail: `Key ${index + 1}`, durationMs: Date.now() - attemptStarted });
-          return res.status(upstream.status).type(contentType).send(body);
+        let parsed: unknown;
+        try { parsed = JSON.parse(body); }
+        catch { parsed = undefined; }
+        if (parsed !== undefined) {
+          const usage = usageCounts(parsed);
+          inputTokens = usage.inputTokens; outputTokens = usage.outputTokens;
         }
+        recordAttempt(provider, index, 'success', 'Upstream completed', Date.now() - attemptStarted);
+        finalProvider = provider.name;
+        await persistOutcome('success', upstream.status, finalProvider);
+        if (parsed !== undefined) return res.json(parsed);
+        return res.status(upstream.status).type(contentType).send(body);
       } catch (error) {
-        if (res.destroyed) return;
-        if (res.headersSent) { res.destroy(); return; }
         finalStatus = 502;
         finalMessage = networkFailure(error);
-        record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: requestedModel, result: 'failed', detail: `Key ${index + 1} · ${finalMessage.slice(0, 70)}`, durationMs: Date.now() - attemptStarted });
+        recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
+        if (res.destroyed) {
+          await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+          return;
+        }
+        if (res.headersSent) {
+          await persistOutcome('failed', finalStatus, provider.name, finalMessage);
+          res.destroy();
+          return;
+        }
       }
     }
   }
-  res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
+  await persistOutcome('failed', finalStatus, finalProvider, finalMessage);
+  return res.status(finalStatus >= 400 ? finalStatus : 502).json({ error: { message: finalMessage, type: 'upstream_error' } });
 });
 
 const webRoot = path.join(projectRoot, 'dist');
