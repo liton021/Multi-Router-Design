@@ -8,6 +8,7 @@ type Provider = {
   id: string;
   name: string;
   baseUrl: string;
+  modelAlias: string;
   keys: string[];
   selectedModels: string[];
   availableModels: string[];
@@ -26,6 +27,7 @@ type Activity = {
   durationMs: number;
 };
 type Store = { providers: Provider[]; activity: Activity[] };
+type ModelRoute = { id: string; upstreamModel: string; provider: Provider };
 
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -46,12 +48,28 @@ async function saveStore() {
   return writeQueue;
 }
 
+function modelAliasBase(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'provider';
+}
+function uniqueModelAlias(name: string, used: Set<string>) {
+  const base = modelAliasBase(name);
+  let alias = base;
+  let suffix = 2;
+  while (used.has(alias)) alias = `${base}-${suffix++}`;
+  used.add(alias);
+  return alias;
+}
+
 async function loadStore() {
   try {
     const loaded = JSON.parse(await readFile(storePath, 'utf8')) as Partial<Store>;
+    const usedAliases = new Set<string>();
     store = {
       providers: Array.isArray(loaded.providers) ? loaded.providers.map((item: any) => ({
         ...item,
+        modelAlias: typeof item.modelAlias === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.modelAlias) && !usedAliases.has(item.modelAlias)
+          ? (usedAliases.add(item.modelAlias), item.modelAlias)
+          : uniqueModelAlias(typeof item.name === 'string' ? item.name : 'provider', usedAliases),
         keys: Array.isArray(item.keys) ? item.keys : [],
         // Migrate configurations made before provider model selection existed.
         selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
@@ -70,6 +88,7 @@ function publicProvider(provider: Provider) {
     id: provider.id,
     name: provider.name,
     baseUrl: provider.baseUrl,
+    modelAlias: provider.modelAlias,
     enabled: provider.enabled,
     keyCount: provider.keys.length,
     keyHints: provider.keys.map((key, index) => `Key ${index + 1} ····${key.slice(-4)}`),
@@ -101,6 +120,29 @@ function isRetryable(status: number) {
 
 function providerById(id: string) {
   return store.providers.find((item) => item.id === id);
+}
+
+function getModelRoutes(): ModelRoute[] {
+  const eligible = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0);
+  const groups = new Map<string, Provider[]>();
+  for (const provider of eligible) for (const model of provider.selectedModels) {
+    const routes = groups.get(model) ?? [];
+    if (!routes.some((route) => route.id === provider.id)) routes.push(provider);
+    groups.set(model, routes);
+  }
+  const usedIds = new Set(groups.keys());
+  const routes: ModelRoute[] = [];
+  for (const [model, providers] of groups) {
+    for (const provider of providers) routes.push({ id: model, upstreamModel: model, provider });
+    if (providers.length < 2) continue;
+    for (const provider of providers) {
+      let id = `${provider.modelAlias}::${model}`;
+      while (usedIds.has(id)) id = `multi-router/${id}`;
+      usedIds.add(id);
+      routes.push({ id, upstreamModel: model, provider });
+    }
+  }
+  return routes;
 }
 
 function networkFailure(error: unknown) {
@@ -153,8 +195,9 @@ app.post('/api/providers', async (req, res) => {
   try { parsedUrl = new URL(baseUrl.trim()); }
   catch { return res.status(400).json({ error: 'Enter a valid provider base URL.' }); }
   if (!['http:', 'https:'].includes(parsedUrl.protocol)) return res.status(400).json({ error: 'Base URL must use HTTP or HTTPS.' });
+  const usedAliases = new Set(store.providers.map((item) => item.modelAlias));
   const provider: Provider = {
-    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), keys: [],
+    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), modelAlias: uniqueModelAlias(name.trim(), usedAliases), keys: [],
     selectedModels: [], availableModels: [], modelsFetchedAt: null, enabled: true, createdAt: new Date().toISOString(),
   };
   store.providers.push(provider);
@@ -322,8 +365,23 @@ app.post('/api/providers/:id/test', async (req, res) => {
 app.get('/api/activity', (_req, res) => res.json({ activity: store.activity }));
 
 app.get('/v1/models', (_req, res) => {
-  const models = [...new Set(store.providers.filter((item) => item.enabled && item.keys.length > 0).flatMap((item) => item.selectedModels))];
-  res.json({ object: 'list', data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'multi-router' })) });
+  const routes = getModelRoutes();
+  const counts = new Map<string, number>();
+  for (const route of routes) counts.set(route.id, (counts.get(route.id) ?? 0) + 1);
+  const seen = new Set<string>();
+  const data = routes.filter((route) => {
+    if (seen.has(route.id)) return false;
+    seen.add(route.id);
+    return true;
+  }).map((route) => {
+    const pooled = (counts.get(route.id) ?? 0) > 1;
+    return {
+      id: route.id, object: 'model', created: 0,
+      owned_by: pooled ? 'multi-router' : route.provider.modelAlias,
+      ...(pooled ? {} : { provider: route.provider.name, upstream_id: route.upstreamModel }),
+    };
+  });
+  res.json({ object: 'list', data });
 });
 
 app.post('/v1/chat/completions', async (req: Request, res: Response) => {
@@ -331,14 +389,15 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
   if (typeof requestedModel !== 'string' || !requestedModel.trim()) {
     return res.status(400).json({ error: { message: 'A model is required.', type: 'invalid_request_error' } });
   }
-  const candidates = store.providers.filter((provider) => provider.enabled && provider.keys.length > 0 && provider.selectedModels.includes(requestedModel));
+  const candidates = getModelRoutes().filter((route) => route.id === requestedModel);
   if (!candidates.length) {
     return res.status(404).json({ error: { message: `No active route is configured for model "${requestedModel}".`, type: 'model_not_found' } });
   }
   const requestId = randomUUID();
   let finalStatus = 502;
   let finalMessage = 'All configured routes failed.';
-  for (const provider of candidates) {
+  for (const route of candidates) {
+    const provider = route.provider;
     for (let index = 0; index < provider.keys.length; index += 1) {
       const key = provider.keys[index];
       const attemptStarted = Date.now();
@@ -350,7 +409,7 @@ app.post('/v1/chat/completions', async (req: Request, res: Response) => {
             'Content-Type': 'application/json',
             ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
           },
-          body: JSON.stringify(req.body),
+          body: JSON.stringify({ ...req.body, model: route.upstreamModel }),
           signal: AbortSignal.timeout(120000),
         });
         if (!upstream.ok) {
