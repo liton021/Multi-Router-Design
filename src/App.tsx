@@ -16,7 +16,7 @@ type Activity = {
   id: string; requestId: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
 };
 type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
-type Status = { ok: boolean; ready?: boolean; authRequired?: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
+type Status = { ok: boolean; ready?: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
 type RequestReport = { id: string; at: string; model: string; task?: 'chat' | 'image_generation'; imageCount?: number; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
 type ReportPeriod = 'day' | 'week' | 'month' | 'lifetime';
@@ -44,13 +44,9 @@ const MODEL_ROW_HEIGHT_DESKTOP = 62;
 const MODEL_ROW_HEIGHT_MOBILE = 100;
 type ModelFilter = 'all' | 'selected' | 'unselected';
 
-const GATEWAY_TOKEN_STORAGE = 'multi-router-session-token';
-function localGatewayToken() { try { return window.sessionStorage.getItem(GATEWAY_TOKEN_STORAGE) || ''; } catch { return ''; } }
 function gatewayFetch(url: string, options?: RequestInit) {
   const headers = new Headers(options?.headers);
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-  const token = localGatewayToken();
-  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
   return fetch(url, { ...options, headers });
 }
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
@@ -134,15 +130,7 @@ export default function App() {
   }, []);
   useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 15000); return () => window.clearInterval(timer); }, [refresh]);
   useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(''), 3200); return () => window.clearTimeout(timer); }, [toast]);
-  function unlockGateway() {
-    const token = window.prompt('Enter the local gateway token configured in MULTI_ROUTER_TOKEN.');
-    if (token === null) return;
-    try {
-      if (token.trim()) window.sessionStorage.setItem(GATEWAY_TOKEN_STORAGE, token.trim());
-      else window.sessionStorage.removeItem(GATEWAY_TOKEN_STORAGE);
-    } catch { setError('Could not store the gateway token in this browser session.'); return; }
-    void refresh();
-  }
+
 
   const gatewayUrl = `${window.location.origin}/v1`;
   const modelMatch = pathname.match(/^\/models\/([^/]+)\/?$/);
@@ -242,9 +230,9 @@ export default function App() {
     </aside>
     {mobileNav && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? error.includes('Gateway token required') ? 'Gateway locked' : 'Gateway offline' : !status ? 'Connecting…' : status.ready ? 'Gateway online' : 'No routes configured'}</div><button className="icon-button" aria-label="Set or clear gateway token" title="Gateway access token" onClick={unlockGateway}><KeyRound size={16} /></button><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
+      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? 'Gateway offline' : !status ? 'Connecting…' : status.ready ? 'Gateway online' : 'No routes configured'}</div><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
       <div className="content-wrap">
-        {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error}{error.includes('Gateway token required') ? ' Enter the local token to unlock the dashboard.' : ' Check that the API server is running.'}</span><button onClick={error.includes('Gateway token required') ? unlockGateway : () => void refresh()}>{error.includes('Gateway token required') ? 'Unlock' : 'Retry'}</button></div>}
+        {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error} Check that the API server is running.</span><button onClick={() => void refresh()}>Retry</button></div>}
         {page === 'Overview' && <Overview providers={providers} activity={activity} status={status} gatewayUrl={gatewayUrl} navigate={navigate} onAdd={openAdd} onCopy={copy} loading={loading} />}
         {page === 'Providers' && <ProvidersPage providers={filteredProviders} allProviders={providers} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/models/${provider.id}`)} onToggle={toggleProvider} onRemove={removeProvider} onMove={moveProvider} loading={loading} />}
         {page === 'API keys' && <ApiKeysPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/api-keys/${provider.id}`)} loading={loading} />}
@@ -252,7 +240,7 @@ export default function App() {
         {page === 'Models' && <ModelsPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/models/${provider.id}`)} onAdd={openAdd} loading={loading} />}
         {page === 'Model detail' && detailProvider && <ProviderModels key={detailProvider.id} provider={detailProvider} allProviders={providers} onBack={() => navigate('/models')} onEdit={() => openEdit(detailProvider)} onManageKeys={() => navigate(`/api-keys/${detailProvider.id}`)} onUpdate={updateProviderState} onToast={setToast} />}
         {(page === 'Model detail' || page === 'API key detail') && !detailProvider && !loading && <div className="not-found panel"><div className="empty-icon"><Route size={19} /></div><h2>Provider not found</h2><p>This provider may have been removed or the link is incorrect.</p><button className="button button-secondary" onClick={() => navigate(page === 'API key detail' ? '/api-keys' : '/models')}>Back to {page === 'API key detail' ? 'API keys' : 'models'}</button></div>}
-        {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} authRequired={status?.authRequired ?? false} onCopy={copy} copied={copied} navigate={navigate} />}
+        {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
         {page === 'Chat' && <ChatPage />}
         {page === 'Images' && <ImagesPage navigate={navigate} />}
@@ -506,7 +494,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   </>;
 }
 
-function ApiAccess({ gatewayUrl, providers, authRequired, onCopy, copied, navigate }: { gatewayUrl: string; providers: Provider[]; authRequired: boolean; onCopy: (text: string, label?: string) => void; copied: boolean; navigate: (path: string) => void }) {
+function ApiAccess({ gatewayUrl, providers, onCopy, copied, navigate }: { gatewayUrl: string; providers: Provider[]; onCopy: (text: string, label?: string) => void; copied: boolean; navigate: (path: string) => void }) {
   const [modelNames, setModelNames] = useState<string[]>([]);
   useEffect(() => {
     let active = true;
@@ -514,16 +502,16 @@ function ApiAccess({ gatewayUrl, providers, authRequired, onCopy, copied, naviga
       if (active) setModelNames(result.data.filter((model) => model.capabilities?.includes('chat')).map((model) => model.id));
     }).catch(() => { if (active) setModelNames([]); });
     return () => { active = false; };
-  }, [authRequired]);
-  const apiKeyPlaceholder = authRequired ? 'your-MULTI_ROUTER_TOKEN' : 'local-gateway';
-  const code = `curl ${gatewayUrl}/chat/completions \\\n  -H "Authorization: Bearer ${apiKeyPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{
+  }, []);
+  const apiKeyPlaceholder = 'not-used';
+  const code = `curl ${gatewayUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{
     "model": "${modelNames[0] || 'select-a-model-first'}",
     "messages": [{ "role": "user", "content": "Hello!" }]
   }'`;
   return <><PageHeading eyebrow="DEVELOPER QUICK START" title="One endpoint. Your whole stack." subtitle="Point any OpenAI-compatible SDK at your local gateway. The router handles the rest." />
     {!modelNames.length && <div className="notice notice-models"><Boxes size={16} /><span>No models are exposed yet. Select models from a provider first.</span><button onClick={() => navigate('/models')}>Choose models</button></div>}
     <div className="access-layout"><div className="access-main"><section className="panel access-panel"><div className="step-heading"><div className="step-number">01</div><div><h2>Set your base URL</h2><p>Replace your provider URL with this single gateway address.</p></div></div><div className="copy-field"><div className="copy-field-icon"><Radio size={17} /></div><code>{gatewayUrl}</code><button className="copy-button" onClick={() => onCopy(gatewayUrl, 'Base URL copied')}><Copy size={14} /> Copy</button></div><div className="hint-line"><span className="hint-dot" /> Selected model IDs are listed at <code>{gatewayUrl}/models</code></div></section>
-      <section className="panel access-panel"><div className="step-heading"><div className="step-number">02</div><div><h2>Send your first request</h2><p>Use an exact model ID that you selected in Models.</p></div><button className="copy-icon" onClick={() => onCopy(code, 'Example copied')} title="Copy example"><Copy size={15} /></button></div><div className="code-window"><div className="code-head"><div className="window-dots"><i /><i /><i /></div><span>TERMINAL · CURL</span><button onClick={() => onCopy(code, 'Example copied')}><Copy size={13} />{copied ? 'Copied' : 'Copy'}</button></div><pre><code>{code}</code></pre></div><p className="code-note"><LockKeyhole size={13} /> {authRequired ? 'Use the MULTI_ROUTER_TOKEN value configured on the gateway.' : 'Loopback mode accepts a placeholder bearer value; provider keys are selected by the local gateway.'}</p></section>
+      <section className="panel access-panel"><div className="step-heading"><div className="step-number">02</div><div><h2>Send your first request</h2><p>Use an exact model ID that you selected in Models.</p></div><button className="copy-icon" onClick={() => onCopy(code, 'Example copied')} title="Copy example"><Copy size={15} /></button></div><div className="code-window"><div className="code-head"><div className="window-dots"><i /><i /><i /></div><span>TERMINAL · CURL</span><button onClick={() => onCopy(code, 'Example copied')}><Copy size={13} />{copied ? 'Copied' : 'Copy'}</button></div><pre><code>{code}</code></pre></div><p className="code-note"><LockKeyhole size={13} /> No gateway token is required. Provider keys are selected by the local gateway.</p></section>
       <section className="panel access-panel sdk-panel"><div className="step-heading"><div className="step-number">03</div><div><h2>Use any OpenAI SDK</h2><p>Just change the base URL. Keep your app code.</p></div></div><div className="sdk-row"><div className="sdk-name"><div className="sdk-icon"><Terminal size={16} /></div><div><strong>Node.js</strong><span>openai package</span></div></div><code className="sdk-install">npm install openai</code></div><div className="sdk-snippet"><pre>{`import OpenAI from "openai";\n\nconst ai = new OpenAI({\n  baseURL: "${gatewayUrl}",\n  apiKey: "${apiKeyPlaceholder}"\n});\n\nconst response = await ai.chat.completions.create({\n  model: "${modelNames[0] || 'select-a-model-first'}",\n  messages: [{ role: "user", content: "Hello!" }]\n});`}</pre></div></section></div>
     <aside className="access-aside"><div className="aside-card aside-security"><div className="aside-icon"><ShieldCheck size={18} /></div><h3>Local-first by default</h3><p>Your dashboard and credentials run on your device in Termux. No cloud account. No data collection.</p><div className="aside-line"><Check size={14} /> Keys stay on this device</div><div className="aside-line"><Check size={14} /> Only selected models are public</div><div className="aside-line"><Check size={14} /> Fail over automatically</div></div><div className="aside-card"><div className="aside-mini-heading"><span className="live-dot" />ROUTING STATUS</div><div className="routing-metric"><strong>{providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0).length}</strong><span>ready routes</span></div><div className="routing-metric"><strong>{modelNames.length}</strong><span>public models</span></div><div className="routing-progress"><span style={{ width: `${Math.min(modelNames.length * 25, 100)}%` }} /></div><button className="aside-action" onClick={() => navigate('/models')}>Manage models <ArrowRight size={14} /></button></div><div className="aside-tip"><div><Sparkles size={15} />TIP</div><p>Enable the same model ID from more than one provider to create an automatic failover route.</p></div></aside></div>
   </>;

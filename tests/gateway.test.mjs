@@ -18,7 +18,7 @@ async function freePort() {
   return port;
 }
 
-test('authenticated gateway cycles all same-model keys up to 30 attempts and cancels disconnected work', async () => {
+test('loopback gateway cycles all same-model keys up to 30 attempts and cancels disconnected work', async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'multi-router-test-'));
   const modelId = 'vendor/shared-model';
   const attempts = [];
@@ -68,30 +68,28 @@ test('authenticated gateway cycles all same-model keys up to 30 attempts and can
   await once(mockUpstream, 'listening');
   const upstreamPort = mockUpstream.address().port;
   const gatewayPort = await freePort();
-  const token = 'test-gateway-secret';
   const child = spawn(process.execPath, ['build/server/index.js'], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(gatewayPort), MULTI_ROUTER_TOKEN: token, MULTI_ROUTER_DATA_DIR: dataDir },
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(gatewayPort), MULTI_ROUTER_DATA_DIR: dataDir },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
   child.stdout.on('data', (chunk) => { logs += chunk; });
   child.stderr.on('data', (chunk) => { logs += chunk; });
   const base = `http://127.0.0.1:${gatewayPort}`;
-  const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
-  const call = (url, method = 'GET', body, auth = true) => fetch(`${base}${url}`, {
+  const call = (url, method = 'GET', body) => fetch(`${base}${url}`, {
     method,
-    headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${token}` } : {}) },
+    headers: { 'content-type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   try {
     let ready = false;
     for (let i = 0; i < 120; i += 1) {
-      try { if ((await call('/api/status', 'GET', undefined, false)).status === 401) { ready = true; break; } } catch { /* Wait for listen. */ }
+      try { if ((await call('/api/status')).status === 200) { ready = true; break; } } catch { /* Wait for listen. */ }
       await delay(50);
     }
     assert(ready, `Gateway did not become ready. Logs: ${logs}`);
-    assert.equal((await call('/api/status', 'GET', undefined, false)).status, 401);
-    assert.equal((await call('/v1/models', 'GET', undefined, false)).status, 401);
+    assert.equal((await call('/api/status')).status, 200);
+    assert.equal((await call('/v1/models')).status, 200);
     const status = await call('/api/status').then((response) => response.json());
     assert.equal(status.ready, false);
 
@@ -169,7 +167,7 @@ test('authenticated gateway cycles all same-model keys up to 30 attempts and can
     hanging = true;
     const controller = new AbortController();
     const pending = fetch(`${base}/v1/chat/completions`, {
-      method: 'POST', headers, signal: controller.signal,
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal,
       body: JSON.stringify({ model: modelId, messages: [{ role: 'user', content: 'cancel me' }] }),
     }).catch((error) => error);
     for (let i = 0; i < 100 && !upstreamClosed; i += 1) await delay(20);
@@ -189,7 +187,6 @@ test('authenticated gateway cycles all same-model keys up to 30 attempts and can
 test('a damaged primary config is preserved while startup recovers the atomic backup', async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'multi-router-recovery-'));
   const gatewayPort = await freePort();
-  const token = 'recovery-test-secret';
   const provider = {
     id: 'backup-provider', name: 'Recovered provider', baseUrl: 'https://example.invalid/v1', modelAlias: 'recovered-provider',
     keys: ['local-test-key'], selectedModels: ['example-model'], chatModels: ['example-model'], imageModels: [],
@@ -200,7 +197,7 @@ test('a damaged primary config is preserved while startup recovers the atomic ba
     writeFile(path.join(dataDir, 'multi-router.json.bak'), JSON.stringify({ providers: [provider], activity: [] }), { mode: 0o600 }),
   ]);
   const child = spawn(process.execPath, ['build/server/index.js'], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(gatewayPort), MULTI_ROUTER_TOKEN: token, MULTI_ROUTER_DATA_DIR: dataDir },
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(gatewayPort), MULTI_ROUTER_DATA_DIR: dataDir },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -210,11 +207,11 @@ test('a damaged primary config is preserved while startup recovers the atomic ba
   try {
     let ready = false;
     for (let i = 0; i < 120; i += 1) {
-      try { if ((await fetch(`${base}/api/status`)).status === 401) { ready = true; break; } } catch { /* Wait for listen. */ }
+      try { if ((await fetch(`${base}/api/status`)).status === 200) { ready = true; break; } } catch { /* Wait for listen. */ }
       await delay(50);
     }
     assert(ready, `Gateway did not start after backup recovery. Logs: ${logs}`);
-    const response = await fetch(`${base}/api/providers`, { headers: { authorization: `Bearer ${token}` } });
+    const response = await fetch(`${base}/api/providers`);
     assert.equal(response.status, 200);
     assert.equal((await response.json()).providers[0].name, 'Recovered provider');
     assert(logs.includes('recovered the previous atomic backup'));
@@ -226,11 +223,10 @@ test('a damaged primary config is preserved while startup recovers the atomic ba
   }
 });
 
-test('an unauthenticated non-loopback bind is forced back to loopback', async () => {
+test('the gateway always forces non-loopback binds back to loopback', async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'multi-router-bind-'));
   const gatewayPort = await freePort();
   const env = { ...process.env, HOST: '0.0.0.0', PORT: String(gatewayPort), MULTI_ROUTER_DATA_DIR: dataDir };
-  delete env.MULTI_ROUTER_TOKEN;
   const child = spawn(process.execPath, ['build/server/index.js'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = '';
   child.stdout.on('data', (chunk) => { logs += chunk; });
@@ -241,7 +237,7 @@ test('an unauthenticated non-loopback bind is forced back to loopback', async ()
       try { response = await fetch(`http://127.0.0.1:${gatewayPort}/api/status`); break; } catch { await delay(50); }
     }
     assert.equal(response?.status, 200, `Loopback gateway did not start. Logs: ${logs}`);
-    assert(logs.includes('Refusing a non-loopback bind without MULTI_ROUTER_TOKEN'));
+    assert(logs.includes('Gateway is loopback-only; forcing the bind to 127.0.0.1.'));
   } finally {
     child.kill('SIGTERM');
     await once(child, 'exit');

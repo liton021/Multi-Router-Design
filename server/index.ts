@@ -1,7 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { Agent, setGlobalDispatcher } from 'undici';
 import { createServer } from 'node:http';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { appendFile, chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -60,7 +60,6 @@ const projectRoot = path.resolve(here, isCompiled ? '../..' : '..');
 const dataDir = process.env.MULTI_ROUTER_DATA_DIR ? path.resolve(process.env.MULTI_ROUTER_DATA_DIR) : path.join(projectRoot, 'data');
 const storePath = path.join(dataDir, 'multi-router.json');
 const reportsPath = path.join(dataDir, 'request-reports.jsonl');
-const gatewayToken = process.env.MULTI_ROUTER_TOKEN?.trim() || '';
 const emptyStore = (): Store => ({ providers: [], activity: [] });
 let store: Store = emptyStore();
 let writeQueue = Promise.resolve();
@@ -350,18 +349,6 @@ function networkFailure(error: unknown) {
 }
 
 app.disable('x-powered-by');
-if (gatewayToken) {
-  app.use(['/api', '/v1'], (req, res, next) => {
-    const provided = req.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
-    const expectedBytes = Buffer.from(gatewayToken);
-    const providedBytes = Buffer.from(provided);
-    if (providedBytes.length !== expectedBytes.length || !timingSafeEqual(providedBytes, expectedBytes)) {
-      req.resume();
-      return res.status(401).json({ error: { message: 'Gateway token required.', type: 'authentication_error' } });
-    }
-    next();
-  });
-}
 const MAX_CONCURRENT_REQUESTS = 128;
 app.use((req, res, next) => {
   if (activeGatewayRequests >= MAX_CONCURRENT_REQUESTS) {
@@ -388,7 +375,6 @@ app.get('/api/status', (_req, res) => {
   res.json({
     ok: true,
     ready: active.length > 0,
-    authRequired: Boolean(gatewayToken),
     service: 'Multi-Router',
     version: '0.2.0',
     providerCount: store.providers.length,
@@ -1008,8 +994,8 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 const port = Number(process.env.PORT || 8787);
 const requestedHost = process.env.HOST || '127.0.0.1';
 const isLoopback = /^(localhost|::1|127(?:\.\d{1,3}){3})$/i.test(requestedHost);
-const host = isLoopback || gatewayToken ? requestedHost : '127.0.0.1';
-if (host !== requestedHost) console.error('Refusing a non-loopback bind without MULTI_ROUTER_TOKEN; using 127.0.0.1 instead.');
+const host = isLoopback ? requestedHost : '127.0.0.1';
+if (host !== requestedHost) console.error('Gateway is loopback-only; forcing the bind to 127.0.0.1.');
 await loadStore();
 const server = createServer(app);
 // Disable Node's inbound request, header, socket-idle, and keep-alive deadlines.

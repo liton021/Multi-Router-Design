@@ -12,7 +12,7 @@ npm run build
 npm start
 ```
 
-Open **http://127.0.0.1:8787** on the same device. The production server binds to loopback by default. If you deliberately bind to another interface, set both `HOST` and a long random `MULTI_ROUTER_TOKEN`; without a token, a non-loopback bind is automatically forced back to `127.0.0.1`. The token protects dashboard management and `/v1` calls without requiring user accounts. The dashboard asks for it once per browser session; API clients send it as `Authorization: Bearer <token>`.
+Open **http://127.0.0.1:8787** on the same device. The gateway has no client-token or account system and always binds to loopback. Any non-loopback `HOST` value is ignored and the server binds to `127.0.0.1`; access it from the same device or through a separately secured tunnel/proxy.
 
 For development, use `npm run dev` and open **http://127.0.0.1:5173**. Vite serves the dashboard and proxies API requests to the local Node server.
 
@@ -41,12 +41,11 @@ Example:
 
 ```sh
 curl http://127.0.0.1:8787/v1/chat/completions \
-  -H 'Authorization: Bearer local-gateway' \
   -H 'Content-Type: application/json' \
   -d '{"model":"provider-model-id-you-enabled","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-When `MULTI_ROUTER_TOKEN` is configured, provide it as the bearer value; otherwise loopback mode accepts a placeholder and upstream API keys are selected by the gateway. The gateway still imposes no request-duration or JSON body-size limit. A silent provider can leave a request pending indefinitely; disconnecting/cancelling the client now aborts the in-flight upstream request. Provider/network failures can still occur independently.
+No gateway bearer token is required. Provider API keys are selected by the local gateway; SDKs that require an `apiKey` option may use a placeholder because the gateway does not authenticate clients. The gateway still imposes no request-duration or JSON body-size limit. A silent provider can leave a request pending indefinitely; disconnecting/cancelling the client now aborts the in-flight upstream request. Provider/network failures can still occur independently.
 
 ## Local data and security
 
@@ -60,6 +59,6 @@ Provider configuration and keys are written to `data/multi-router.json`, which i
 - No health-based cooldown, load balancing, or per-provider rate accounting yet.
 - Local dashboard and file-backed storage; no hosted accounts or cloud sync.
 - Local reports are append-only JSONL and automatically compact to a recent-history window around 12 MiB after crossing 16 MiB; this keeps disk and report-query costs bounded. The Reports “Lifetime” range covers retained history.
-- The gateway caps concurrent inbound requests at 128 and returns a retryable 503 when saturated. This is a concurrency safeguard only: there is no request-duration, upstream-response, or JSON body-size limit.
+- The gateway caps concurrent inbound requests at 128 and returns a retryable 503 when saturated. This is a concurrency safeguard only: there is no request-duration, upstream-response, or JSON body-size limit. The server binds to loopback only because client authentication is intentionally not provided.
 - `/api/status` reports process availability separately from route readiness; provider health is marked unknown until tested or used, then reflects the latest upstream result.
-- `npm test` runs the production build and gateway integration tests covering authentication, default bind safety, config recovery, bounded reports, 30-attempt route/key cycling, cancellation, large JSON requests, delayed upstream responses, and process health.
+- `npm test` runs the production build and gateway integration tests covering unauthenticated loopback access, bind safety, config recovery, bounded reports, 30-attempt route/key cycling, cancellation, large JSON requests, delayed upstream responses, and process health.
