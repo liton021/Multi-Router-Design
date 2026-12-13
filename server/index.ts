@@ -819,7 +819,8 @@ app.post('/v1/chat/completions', asyncRoute(async (req: Request, res: Response) 
   const validMessages = Array.isArray(req.body?.messages) && req.body.messages.length > 0
     && req.body.messages.every((message: any) => message && typeof message === 'object'
       && typeof message.role === 'string' && message.role.trim().length > 0
-      && (typeof message.content === 'string' || Array.isArray(message.content)));
+      && (message.content === null || message.content === undefined
+        || typeof message.content === 'string' || Array.isArray(message.content)));
   if (typeof requestedModel !== 'string' || !requestedModel.trim() || !validMessages) {
     const message = 'A model and at least one valid chat message are required.';
     await persistOutcome('failed', 400, undefined, message);
