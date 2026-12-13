@@ -149,15 +149,16 @@ test('loopback gateway cycles all same-model keys up to 30 attempts and cancels 
     assert(attempts.slice(beforeImage).every((attempt) => attempt.path === '/v1/images/generations'));
     statusOverride = 0;
 
-    const aliasUpdate = await call(`/api/providers/${providers[0].id}`, 'PUT', { modelAliases: { [modelId]: 'friendly-chat-model' } });
-    assert.equal(aliasUpdate.status, 200);
-    assert.equal((await aliasUpdate.json()).provider.modelAliases[modelId], 'friendly-chat-model');
+    const longAlias = `-${'x'.repeat(300)}`;
+    const aliasUpdate = await call(`/api/providers/${providers[0].id}`, 'PUT', { modelAliases: { [modelId]: longAlias } });
+    assert.equal(aliasUpdate.status, 200, 'custom gateway IDs may start with a hyphen and exceed 128 characters');
+    assert.equal((await aliasUpdate.json()).provider.modelAliases[modelId], longAlias);
     const modelCatalog = await call('/v1/models').then((response) => response.json());
-    assert(modelCatalog.data.some((model) => model.id === 'friendly-chat-model'));
+    assert(modelCatalog.data.some((model) => model.id === longAlias));
     assert(modelCatalog.data.some((model) => model.id === modelId), 'unrenamed provider routes remain available');
     successfulKey = 'p1-k1';
     const beforeAliasRequest = attempts.length;
-    assert.equal((await call('/v1/chat/completions', 'POST', { model: 'friendly-chat-model', messages: [{ role: 'user', content: 'alias test' }] })).status, 200);
+    assert.equal((await call('/v1/chat/completions', 'POST', { model: longAlias, messages: [{ role: 'user', content: 'alias test' }] })).status, 200);
     assert.equal(attempts.length, beforeAliasRequest + 1);
     assert.equal(attempts.at(-1).key, 'p1-k1');
     assert.equal(JSON.parse(attempts.at(-1).body).model, modelId, 'custom gateway IDs must still forward the original upstream ID');

@@ -469,8 +469,8 @@ app.put('/api/providers/:id', asyncRoute(async (req, res) => {
       return res.status(400).json({ error: 'Model aliases must be an object mapping selected upstream model IDs to gateway IDs.' });
     }
     const entries = Object.entries(modelAliases);
-    if (entries.some(([model, alias]) => !resultingSelection.has(model) || typeof alias !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(alias.trim()))) {
-      return res.status(400).json({ error: 'Aliases must map selected models to unique gateway IDs using letters, numbers, dot, underscore, colon, or hyphen (up to 128 characters).' });
+    if (entries.some(([model, alias]) => !resultingSelection.has(model) || typeof alias !== 'string' || !alias.trim())) {
+      return res.status(400).json({ error: 'Aliases must map selected models to non-empty gateway IDs.' });
     }
     const aliases = entries.map(([, alias]) => (alias as string).trim());
     if (new Set(aliases).size !== aliases.length) return res.status(400).json({ error: 'Each selected model must have a unique gateway ID.' });

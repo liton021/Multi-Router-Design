@@ -476,7 +476,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   function renameModelGatewayId(model: string) {
     const defaultId = exposedModelId(model, provider, allProviders, selected);
     const currentId = modelAliases[model] ?? defaultId;
-    const entered = window.prompt('Choose a gateway ID (letters, numbers, dot, underscore, colon, or hyphen; up to 128 characters). Leave blank to restore the default. The upstream model ID stays unchanged.', currentId);
+    const entered = window.prompt('Choose any non-empty gateway ID; hyphens and long IDs are supported. Leave blank to restore the default. The upstream model ID stays unchanged.', currentId);
     if (entered === null) return;
     const alias = entered.trim();
     if (!alias || alias === defaultId) {
