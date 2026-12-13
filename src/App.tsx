@@ -18,7 +18,7 @@ type Activity = {
 type RequestActivity = { requestId: string; at: string; model: string; result: 'success' | 'failed'; durationMs: number; attempts: Activity[]; successfulAttempt?: Activity };
 type Status = { ok: boolean; ready?: boolean; providerCount: number; activeCount: number; keyCount: number; modelCount: number; uptime: number };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
-type RequestReport = { id: string; at: string; model: string; task?: 'chat' | 'image_generation'; imageCount?: number; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
+type RequestReport = { id: string; at: string; model: string; task?: 'chat' | 'image_generation' | 'image_editing'; imageCount?: number; result: 'success' | 'failed'; durationMs: number; provider?: string; status?: number; inputTokens?: number; outputTokens?: number; error?: string; attempts: ReportAttempt[] };
 type ReportPeriod = 'day' | 'week' | 'month' | 'lifetime';
 type ReportData = {
   period: ReportPeriod; summary: { requests: number; imageRequests: number; successes: number; failures: number; inputTokens: number; outputTokens: number; usageRecords: number; unknownUsageRecords: number; averageDurationMs: number };
@@ -582,7 +582,7 @@ function ReportsPage() {
         <ReportStat icon={CheckCircle2} label="Successful" value={formatTokens(summary?.successes)} note={summary?.requests ? `${Math.round((summary.successes / summary.requests) * 100)}% success rate` : 'No calls in this range'} tone="green" />
         <ReportStat icon={Boxes} label="Input tokens" value={formatTokens(summary?.inputTokens)} note={`${formatTokens(summary?.usageRecords)} calls reported usage`} tone="blue" />
         <ReportStat icon={MessageSquareText} label="Output tokens" value={formatTokens(summary?.outputTokens)} note={`${formatTokens(summary?.unknownUsageRecords)} calls had no usage data`} tone="amber" />
-        <ReportStat icon={ImageIcon} label="Image calls" value={formatTokens(summary?.imageRequests)} note="Image generation requests" tone="blue" />
+        <ReportStat icon={ImageIcon} label="Image calls" value={formatTokens(summary?.imageRequests)} note="Image generation & edit requests" tone="blue" />
         <ReportStat icon={Clock3} label="Avg. duration" value={`${formatTokens(summary?.averageDurationMs)} ms`} note="Includes upstream retries" tone="slate" />
       </div>
       <div className="report-chart-grid">
@@ -617,7 +617,7 @@ function ReportBreakdown({title,empty,rows}:{title:string;empty:string;rows:Brea
   return <section className="panel report-breakdown"><div className="report-section-heading"><div><h2>{title}</h2><p>Most active in selected range</p></div></div>{rows.length?<div className="breakdown-list">{rows.map((row)=><div className="breakdown-row" key={row.name}><div><strong title={row.name}>{row.name}</strong><span>{row.successes} ok · {row.failures} failed</span></div><b>{row.requests} req</b><small>{formatTokens(row.inputTokens)} in / {formatTokens(row.outputTokens)} out</small></div>)}</div>:<div className="breakdown-empty">{empty}</div>}</section>;
 }
 function ReportRecordRow({record}:{record:RequestReport}) {
-  return <details className="report-record"><summary><span className={`report-result ${record.result}`}>{record.result}</span><span className="report-record-model" title={record.model}>{record.model}</span><span className="report-record-task">{record.task==='image_generation'?'Image':'Chat'}</span><span className="report-record-provider">{record.provider ?? 'No route'}</span><span className="report-record-tokens">{record.task==='image_generation'?`${record.imageCount??'—'} image${record.imageCount===1?'':'s'}`:`${formatTokens(record.inputTokens)} in · ${formatTokens(record.outputTokens)} out`}</span><span className="report-record-time">{new Date(record.at).toLocaleString()}</span><span className="report-record-duration">{record.durationMs} ms</span></summary><div className="report-record-details">{record.error&&<p className="report-error-text">{record.error}{record.status?` · HTTP ${record.status}`:''}</p>}{record.attempts.length?<div className="report-attempts">{record.attempts.map((attempt,index)=><div key={`${record.id}-${index}`}><span className={`report-result ${attempt.result}`}>{attempt.result}</span><strong>{attempt.provider}</strong><span>Key slot {attempt.keyIndex} · {attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div>:<p>No upstream route attempt (invalid model or missing route).</p>}<small>Request ID: {record.id}</small></div></details>;
+  return <details className="report-record"><summary><span className={`report-result ${record.result}`}>{record.result}</span><span className="report-record-model" title={record.model}>{record.model}</span><span className="report-record-task">{record.task==='image_editing'?'Edit':record.task==='image_generation'?'Image':'Chat'}</span><span className="report-record-provider">{record.provider ?? 'No route'}</span><span className="report-record-tokens">{record.task==='image_generation'||record.task==='image_editing'?`${record.imageCount??'—'} image${record.imageCount===1?'':'s'}`:`${formatTokens(record.inputTokens)} in · ${formatTokens(record.outputTokens)} out`}</span><span className="report-record-time">{new Date(record.at).toLocaleString()}</span><span className="report-record-duration">{record.durationMs} ms</span></summary><div className="report-record-details">{record.error&&<p className="report-error-text">{record.error}{record.status?` · HTTP ${record.status}`:''}</p>}{record.attempts.length?<div className="report-attempts">{record.attempts.map((attempt,index)=><div key={`${record.id}-${index}`}><span className={`report-result ${attempt.result}`}>{attempt.result}</span><strong>{attempt.provider}</strong><span>Key slot {attempt.keyIndex} · {attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div>:<p>No upstream route attempt (invalid model or missing route).</p>}<small>Request ID: {record.id}</small></div></details>;
 }
 type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string;capabilities?:string[]};
 type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
@@ -690,18 +690,54 @@ function ChatPage() {
   </>;
 }
 
-type GeneratedImage={url?:string;b64_json?:string;revised_prompt?:string};
+type GeneratedImage = { url?: string; b64_json?: string; revised_prompt?: string };
+type StudioMode = 'generate' | 'edit';
+type StudioMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  prompt: string;
+  mode: StudioMode;
+  size?: string;
+  source?: string;
+  sourceName?: string;
+  status?: 'pending' | 'done' | 'error';
+  images?: GeneratedImage[];
+  error?: string;
+};
+
+const IMAGE_SIZES = [
+  { value: '1024x1024', label: 'Square · 1024 × 1024' },
+  { value: '1024x1536', label: 'Portrait · 1024 × 1536' },
+  { value: '1536x1024', label: 'Landscape · 1536 × 1024' },
+  { value: '512x512', label: 'Small · 512 × 512' },
+];
+
+function readImageFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Could not read the image file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [models, setModels] = useState<ChatModel[]>([]);
   const [model, setModel] = useState('');
-  const [prompt, setPrompt] = useState('');
+  const [messages, setMessages] = useState<StudioMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [mode, setMode] = useState<StudioMode>('generate');
   const [size, setSize] = useState('1024x1024');
-  const [images, setImages] = useState<GeneratedImage[]>([]);
+  const [sourceImage, setSourceImage] = useState<{ name: string; url: string } | null>(null);
   const [loadingModels, setLoadingModels] = useState(true);
-  const [generating, setGenerating] = useState(false);
-  const [error, setError] = useState('');
+  const [sending, setSending] = useState(false);
   const [modelError, setModelError] = useState('');
+  const [dropActive, setDropActive] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
   const requestController = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
+
   const loadModels = useCallback(async () => {
     setLoadingModels(true); setModelError('');
     try {
@@ -713,37 +749,175 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     finally { setLoadingModels(false); }
   }, []);
   useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
-  async function generate(event: React.FormEvent) {
-    event.preventDefault();
-    if (!model || !prompt.trim() || generating) return;
-    const controller = new AbortController();
-    requestController.current = controller;
-    setGenerating(true); setError(''); setImages([]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
+
+  async function attachFile(file: File | null | undefined) {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setModelError('Only image files can be attached to an edit.');
+      return;
+    }
     try {
-      const response = await gatewayFetch('/v1/images/generations', {
+      const url = await readImageFile(file);
+      setSourceImage({ name: file.name, url });
+      setModelError('');
+    } catch (cause) {
+      setModelError(cause instanceof Error ? cause.message : 'Could not read the image file.');
+    }
+  }
+
+  function handleDrop(event: React.DragEvent) {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDropActive(false);
+    if (sending) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      setMode('edit');
+      void attachFile(file);
+    }
+  }
+
+  async function runImageRequest(opts: { prompt: string; messageId: string; sourceUrl?: string; sourceName?: string; mode: StudioMode; size?: string; controller: AbortController }) {
+    const { prompt, messageId, sourceUrl, mode: runMode, size: runSize, controller } = opts;
+    const endpoint = runMode === 'edit' ? '/v1/images/edits' : '/v1/images/generations';
+    const body: Record<string, unknown> = { model, prompt };
+    if (runMode === 'edit') body.image = sourceUrl;
+    if (runMode === 'generate') body.size = runSize;
+    body.n = 1;
+    try {
+      const response = await gatewayFetch(endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ model, prompt: prompt.trim(), size, n: 1 }),
+        body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error?.message || payload.error || `Image request failed (${response.status})`);
       if (!Array.isArray(payload.data) || !payload.data.length) throw new Error('The provider returned no image data.');
-      setImages(payload.data);
+      setMessages((current) => current.map((item) => item.id === messageId ? { ...item, status: 'done', images: payload.data } : item));
     } catch (cause) {
-      setError(controller.signal.aborted ? 'Image generation cancelled.' : cause instanceof Error ? cause.message : 'Image generation failed. Check the provider and retry.');
+      const message = controller.signal.aborted
+        ? 'Request cancelled.'
+        : cause instanceof Error ? cause.message : 'Image request failed. Check the provider and retry.';
+      setMessages((current) => current.map((item) => item.id === messageId ? { ...item, status: 'error', error: message } : item));
     } finally {
       if (requestController.current === controller) requestController.current = null;
-      setGenerating(false);
+      setSending(false);
     }
   }
+
+  function launchRun(prompt: string, runMode: StudioMode, sourceUrl: string | undefined, sourceName: string | undefined, runSize: string | undefined) {
+    const userId = crypto.randomUUID();
+    const assistantId = crypto.randomUUID();
+    const userLine: StudioMessage = { id: userId, role: 'user', prompt, mode: runMode, size: runMode === 'generate' ? runSize : undefined, source: sourceUrl, sourceName };
+    const assistantLine: StudioMessage = { id: assistantId, role: 'assistant', prompt, mode: runMode, source: sourceUrl, sourceName, status: 'pending', size: runMode === 'generate' ? runSize : undefined };
+    setMessages((current) => [...current, userLine, assistantLine]);
+    setSending(true);
+    const controller = new AbortController();
+    requestController.current = controller;
+    void runImageRequest({ prompt, messageId: assistantId, sourceUrl, sourceName, mode: runMode, size: runSize, controller });
+  }
+
+  function sendMessage(event?: React.FormEvent) {
+    event?.preventDefault();
+    const prompt = input.trim();
+    if (!model || sending || !prompt) return;
+    if (mode === 'edit' && !sourceImage) return;
+    launchRun(prompt, mode, sourceImage?.url, sourceImage?.name, size);
+    setInput('');
+    setSourceImage(null);
+  }
+
+  function rerunMessage(message: StudioMessage) {
+    if (sending) return;
+    launchRun(message.prompt, message.mode, message.source, message.sourceName, message.size);
+  }
+
+  function switchMode(next: StudioMode) {
+    if (next === 'generate') setSourceImage(null);
+    setMode(next);
+  }
+
+  function stopRequest() { requestController.current?.abort(); }
+  function clearConversation() { if (sending) return; setMessages([]); setSourceImage(null); setInput(''); }
+
   const selected = models.find((item) => item.id === model);
-  return <><PageHeading eyebrow="LOCAL IMAGE PLAYGROUND" title="Images" subtitle="Generate images through the OpenAI-compatible images endpoint." action={<button className="button button-secondary" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={15} className={loadingModels ? 'spin' : ''}/> Refresh models</button>}/>
-    <div className="image-playground-layout"><section className="panel image-controls"><div className="image-panel-heading"><div className="image-panel-icon"><ImageIcon size={19}/></div><div><h2>Image generation</h2><p>Only models explicitly marked for image generation are routed here.</p></div></div>
+  const editBlocked = mode === 'edit' && !sourceImage;
+  return <><PageHeading eyebrow="LOCAL IMAGE STUDIO" title="Images" subtitle="Generate images and edit existing ones through your local OpenAI-compatible gateway." action={sending
+    ? <button className="button button-secondary" onClick={stopRequest}><X size={15}/> Stop request</button>
+    : <button className="button button-secondary" onClick={clearConversation} disabled={!messages.length}><Trash2 size={15}/> Clear conversation</button>} />
+    <section className="panel chat-playground image-studio">
+      <div className="chat-toolbar">
+        <label><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · failover pool' : ''}</option>)}</select></label>
+        <div className="studio-mode" role="tablist" aria-label="Image mode">
+          <button role="tab" aria-selected={mode === 'generate'} className={mode === 'generate' ? 'active' : ''} onClick={() => switchMode('generate')} disabled={sending}><Sparkles size={14}/> Generate</button>
+          <button role="tab" aria-selected={mode === 'edit'} className={mode === 'edit' ? 'active' : ''} onClick={() => switchMode('edit')} disabled={sending}><Pencil size={14}/> Edit</button>
+        </div>
+        <button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>
+        {selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}
+      </div>
       {modelError && <div className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
       {!loadingModels && !models.length && !modelError && <div className="chat-empty image-model-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
-      {models.length > 0 && <form className="image-form" onSubmit={(event) => void generate(event)}><label className="field-label">Image model<select value={model} onChange={(event) => setModel(event.target.value)} disabled={generating}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · failover pool' : ''}</option>)}</select></label>{selected && <div className="image-route-note"><Route size={14}/>{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Failover across image-enabled providers' : `Route · ${selected.owned_by}`}</div>}<label className="field-label">Prompt<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={5} placeholder="Describe the image you want to generate…" disabled={generating}/></label><label className="field-label">Size<select value={size} onChange={(event) => setSize(event.target.value)} disabled={generating}><option value="1024x1024">Square · 1024 × 1024</option><option value="1024x1536">Portrait · 1024 × 1536</option><option value="1536x1024">Landscape · 1536 × 1024</option><option value="512x512">Small · 512 × 512</option></select></label>{error && <div className="chat-error image-error"><TriangleAlert size={15}/><span>{error}</span></div>}<button className="button button-primary image-generate-button" disabled={!prompt.trim() || !model || generating}>{generating ? <LoaderCircle size={16} className="spin"/> : <ImageIcon size={16}/>} {generating ? 'Generating…' : 'Generate image'}</button></form>}
       {loadingModels && !models.length && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Finding image-capable models…</div>}
-      <div className="chat-privacy image-privacy"><LockKeyhole size={13}/><span>Prompts are sent to the chosen provider for generation, but are not stored in local reports.</span></div>
-    </section><section className="panel image-results"><div className="report-section-heading"><div><h2>Result</h2><p>{images.length ? `${images.length} image${images.length === 1 ? '' : 's'} returned` : 'Your generated image will appear here'}</p></div>{images.length > 0 && <button className="text-button" onClick={() => setImages([])}>Clear result <X size={13}/></button>}</div>{generating ? <div className="image-result-empty"><LoaderCircle size={25} className="spin"/><strong>Creating your image…</strong><span>You can stop the upstream request at any time.</span><button className="button button-secondary" onClick={() => requestController.current?.abort()}><X size={14}/> Stop generation</button></div> : images.length ? images.map((image, index) => { const src = image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : ''); return <figure className="generated-image" key={`${index}-${image.url ?? 'base64'}`}>{src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="image-result-empty">No preview available for this response.</div>}{image.revised_prompt && <figcaption>{image.revised_prompt}</figcaption>}{src && <a className="button button-secondary" href={src} download={`multi-router-image-${index + 1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}</figure>; }) : <div className="image-result-empty"><div className="image-empty-icon"><ImageIcon size={26}/></div><strong>Ready when you are</strong><span>Pick an image model and describe what to create.</span></div>}</section></div>
+      <div
+        className={`image-thread chat-messages ${dropActive ? 'drop-active' : ''}`}
+        onDragEnter={() => { if (!sending) { dragDepth.current += 1; setDropActive(true); } }}
+        onDragOver={(event) => event.preventDefault()}
+        onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDropActive(false); }}
+        onDrop={handleDrop}
+      >
+        {messages.length === 0 && !loadingModels && models.length > 0 &&
+          <div className="chat-welcome">
+            <div className="chat-welcome-icon"><ImageIcon size={22}/></div>
+            <h2>Create or refine an image</h2>
+            <p>{mode === 'generate' ? 'Describe what you want to generate and send it to the selected image model.' : 'Upload an image, describe the edit, and send it to the selected image model. Drop a file anywhere on this panel to attach it.'}</p>
+            <button onClick={() => switchMode(mode === 'generate' ? 'edit' : 'generate')}>{mode === 'generate' ? 'Switch to Edit' : 'Switch to Generate'} <ArrowRight size={14}/></button>
+          </div>
+        }
+        {messages.map((message) => message.role === 'user'
+          ? (
+            <article key={message.id} className="chat-message user">
+              <span className="chat-message-role">You · {message.mode === 'edit' ? 'Edit image' : 'Generate image'}</span>
+              {message.source && <img className="studio-source-thumb" src={message.source} alt={message.sourceName || 'Attached source image'}/>}
+              <div className="chat-message-content">{message.prompt}</div>
+            </article>
+          )
+          : (
+            <article key={message.id} className="chat-message assistant">
+              <span className="chat-message-role">Assistant{message.mode === 'edit' ? ' · edit' : ''}{message.size ? ` · ${message.size.split('x')[0]}×${message.size.split('x')[1]}` : ''}</span>
+              {message.status === 'pending' && <div className="chat-typing"><i/><i/><i/> {message.mode === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
+              {message.status === 'error' && <div className="chat-error studio-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
+              {message.status === 'done' && message.images?.map((image, index) => {
+                const src = image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : '');
+                return (
+                  <div className="studio-image-frame" key={`${message.id}-${index}`}>
+                    {src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="studio-image-fallback">No preview available for this response.</div>}
+                    {image.revised_prompt && <p className="studio-image-caption">{image.revised_prompt}</p>}
+                    {src && <a className="button button-secondary studio-image-download" href={src} download={`multi-router-image-${index + 1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}
+                  </div>
+                );
+              })}
+              {message.status === 'done' && <div className="studio-message-actions"><button className="text-button" onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run this prompt</button></div>}
+            </article>
+          )
+        )}
+        <div ref={endRef}/>
+      </div>
+      {dropActive && <div className="studio-drop-overlay"><ImageIcon size={22}/><span>Drop image to attach for editing</span></div>}
+      <form className="chat-composer" onSubmit={(event) => void sendMessage(event)}>
+        <div className="studio-composer-top">
+          {mode === 'edit' && (
+            sourceImage
+              ? <div className="studio-source"><img src={sourceImage.url} alt="Attached source image"/><div><strong>{sourceImage.name}</strong><span>{Math.round(sourceImage.url.length / 1024)} KB base64</span></div><button type="button" className="icon-button" aria-label="Remove attached image" onClick={() => setSourceImage(null)}><X size={15}/></button></div>
+              : <button type="button" className="studio-upload" onClick={() => fileInputRef.current?.click()}><Plus size={16}/> Attach an image to edit<small>Drop a file anywhere on the panel, or click to choose one</small></button>
+          )}
+          {mode === 'generate' && <label className="studio-size">Size<select value={size} onChange={(event) => setSize(event.target.value)} disabled={sending}>{IMAGE_SIZES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label>}
+          <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
+        </div>
+        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder={mode === 'edit' ? 'Describe the edit, e.g. “make it a studio shot with neon backlight”…' : 'Describe the image you want to generate…'} disabled={!model || sending || (mode === 'edit' && editBlocked)} rows={2}/>
+        <div><span>{mode === 'edit' ? (editBlocked ? 'Attach an image to edit it' : 'Enter to edit · Shift+Enter for new line') : 'Enter to send · Shift+Enter for new line'}</span><button className="button button-primary" disabled={!input.trim() || !model || sending || editBlocked}>{sending ? <LoaderCircle size={16} className="spin"/> : <ImageIcon size={16}/>}{sending ? (mode === 'edit' ? 'Editing…' : 'Generating…') : (mode === 'edit' ? 'Edit image' : 'Generate image')}</button></div>
+      </form>
+      <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts are sent to the chosen provider, but are not stored in local reports or activity logs.</span></div>
+    </section>
   </>;
 }
 

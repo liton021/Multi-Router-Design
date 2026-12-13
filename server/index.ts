@@ -39,7 +39,7 @@ type Store = { providers: Provider[]; activity: Activity[] };
 type ModelRoute = { id: string; upstreamModel: string; provider: Provider };
 type ReportAttempt = { provider: string; keyIndex: number; result: 'success' | 'failed'; detail: string; durationMs: number };
 type RequestReport = {
-  id: string; at: string; model: string; task: 'chat' | 'image_generation'; result: 'success' | 'failed'; durationMs: number;
+  id: string; at: string; model: string; task: 'chat' | 'image_generation' | 'image_editing'; result: 'success' | 'failed'; durationMs: number;
   provider?: string; status?: number; inputTokens?: number; outputTokens?: number; imageCount?: number; error?: string; attempts: ReportAttempt[];
 };
 
@@ -656,7 +656,7 @@ function parseReportLine(line: string): RequestReport | undefined {
   try {
     const value = JSON.parse(line) as RequestReport;
     if (!value || typeof value.at !== 'string' || !Number.isFinite(Date.parse(value.at))) return undefined;
-    return { ...value, task: value.task === 'image_generation' ? 'image_generation' : 'chat', attempts: Array.isArray(value.attempts) ? value.attempts : [] };
+    return { ...value, task: value.task === 'image_generation' || value.task === 'image_editing' ? value.task : 'chat', attempts: Array.isArray(value.attempts) ? value.attempts : [] };
   } catch { return undefined; }
 }
 
@@ -705,12 +705,12 @@ app.get('/api/reports', asyncRoute(async (req, res) => {
       const item = parseReportLine(line);
       if (!item || Date.parse(item.at) < since) continue;
       total += 1;
-      if (item.task !== 'image_generation') chatRequests += 1;
+      if (item.task !== 'image_generation' && item.task !== 'image_editing') chatRequests += 1;
       if (item.result === 'success') successes += 1; else failures += 1;
       totalDuration += Number.isFinite(item.durationMs) ? item.durationMs : 0;
       const input = Number.isFinite(item.inputTokens) ? item.inputTokens! : 0;
       const output = Number.isFinite(item.outputTokens) ? item.outputTokens! : 0;
-      if (item.task !== 'image_generation' && (item.inputTokens !== undefined || item.outputTokens !== undefined)) usageRecords += 1;
+      if (item.task !== 'image_generation' && item.task !== 'image_editing' && (item.inputTokens !== undefined || item.outputTokens !== undefined)) usageRecords += 1;
       inputTokens += input; outputTokens += output;
       const date = new Date(item.at);
       let bucketKey: string; let bucketLabel: string;
@@ -1012,6 +1012,114 @@ app.post('/v1/images/generations', asyncRoute(async (req: Request, res: Response
       try { parsed = JSON.parse(body); } catch { parsed = undefined; }
       if (Array.isArray(parsed?.data)) imageCount = parsed.data.length;
       recordAttempt(provider, index, 'success', 'Image generation completed', Date.now() - attemptStarted);
+      await persistOutcome('success', upstream.status, finalProvider);
+      if (parsed !== undefined) return res.status(upstream.status).json(parsed);
+      return res.status(upstream.status).type(contentType).send(body);
+    } catch (error) {
+      finalMessage = networkFailure(error);
+      recordAttempt(provider, index, 'failed', finalMessage, Date.now() - attemptStarted);
+      if (res.destroyed) {
+        await persistOutcome('failed', 499, provider.name, 'Client disconnected before completion.');
+        return;
+      }
+    }
+  }
+  finalMessage = `No API key returned a successful response after ${reportAttempts.length} upstream attempts. Last failure: ${finalMessage}`;
+  await persistOutcome('failed', 502, finalProvider, finalMessage);
+  return res.status(502).json({ error: { message: finalMessage, type: 'upstream_error', code: 'all_upstreams_failed' } });
+}));
+
+function parseImagePayload(value: unknown): { bytes: Uint8Array<ArrayBuffer>; mime: string } | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  let base64 = value.trim();
+  let mime = 'image/png';
+  const dataUrl = base64.match(/^data:([^;,]+);base64,(.*)$/s);
+  if (dataUrl) { mime = dataUrl[1]; base64 = dataUrl[2]; }
+  else {
+    const prefixed = base64.match(/^([^;,]+);base64,(.*)$/s);
+    if (prefixed) { mime = prefixed[1]; base64 = prefixed[2]; }
+  }
+  const raw = Buffer.from(base64, 'base64');
+  if (!raw.length) return null;
+  const bytes = new Uint8Array(raw.length);
+  bytes.set(raw);
+  return { bytes, mime };
+}
+
+app.post('/v1/images/edits', asyncRoute(async (req: Request, res: Response) => {
+  const requestStarted = Date.now();
+  const requestId = randomUUID();
+  const upstreamController = new AbortController();
+  res.once('close', () => { if (!res.writableEnded) upstreamController.abort(); });
+  const requestedModel = req.body?.model;
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  const imagePayload = parseImagePayload(req.body?.image);
+  const maskPayload = typeof req.body?.mask === 'string' ? parseImagePayload(req.body.mask) : null;
+  const reportAttempts: ReportAttempt[] = [];
+  let finalProvider: string | undefined;
+  let imageCount: number | undefined;
+  const persistOutcome = async (result: 'success' | 'failed', status: number, provider?: string, error?: string) => {
+    const report: RequestReport = {
+      id: requestId, at: new Date().toISOString(), model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)',
+      task: 'image_editing', result, status, durationMs: Date.now() - requestStarted,
+      ...(provider ? { provider } : {}), ...(imageCount !== undefined ? { imageCount } : {}),
+      ...(error ? { error: error.slice(0, 240) } : {}), attempts: [...reportAttempts],
+    };
+    try { await saveReport(report); } catch { console.error('Could not append a local request report.'); }
+  };
+  const recordAttempt = (provider: Provider, keyIndex: number, result: 'success' | 'failed', detail: string, durationMs: number) => {
+    reportAttempts.push({ provider: provider.name, keyIndex: keyIndex + 1, result, detail, durationMs });
+    finalProvider = provider.name;
+    updateProviderHealth(provider, result, detail);
+    if (result === 'success') preferredKeys.set(provider.id, provider.keys[keyIndex]);
+    record({ id: randomUUID(), requestId, at: new Date().toISOString(), provider: provider.name, model: typeof requestedModel === 'string' ? requestedModel.slice(0, 256) : '(missing model)', result, detail: `Key ${keyIndex + 1} · ${detail}`, durationMs });
+  };
+  if (typeof requestedModel !== 'string' || !requestedModel.trim() || !prompt || !imagePayload) {
+    await persistOutcome('failed', 400, undefined, 'A model, prompt, and source image are required.');
+    return res.status(400).json({ error: { message: 'A model, prompt, and source image are required.', type: 'invalid_request_error' } });
+  }
+  const candidates = getModelRoutes().filter((route) => route.id === requestedModel && route.provider.imageModels.includes(route.upstreamModel));
+  if (!candidates.length) {
+    const message = `No image-generation route is enabled for model "${requestedModel}". Mark a selected provider model for image generation first.`;
+    await persistOutcome('failed', 404, undefined, message);
+    return res.status(404).json({ error: { message, type: 'model_not_found' } });
+  }
+  let finalMessage = 'All upstream attempts failed.';
+  const attemptPlan = keyAttemptPlan(candidates);
+  for (let attemptNumber = 0; attemptNumber < MAX_UPSTREAM_ATTEMPTS; attemptNumber += 1) {
+    const { route, keyIndex: index, key } = attemptPlan[attemptNumber % attemptPlan.length];
+    const provider = route.provider;
+    const attemptStarted = Date.now();
+    try {
+      const form = new FormData();
+      form.append('model', route.upstreamModel);
+      form.append('prompt', prompt);
+      form.append('image', new Blob([imagePayload.bytes], { type: imagePayload.mime }), 'image.png');
+      if (typeof req.body?.n === 'number' && Number.isFinite(req.body.n) && req.body.n > 0) form.append('n', String(Math.min(Math.floor(req.body.n), 10)));
+      if (typeof req.body?.size === 'string' && req.body.size.trim()) form.append('size', req.body.size.trim());
+      if (maskPayload) form.append('mask', new Blob([maskPayload.bytes], { type: maskPayload.mime }), 'mask.png');
+      const upstream = await fetch(endpoint(provider.baseUrl, 'images/edits'), {
+        method: 'POST', headers: {
+          Authorization: `Bearer ${key}`,
+          ...(req.headers['user-agent'] ? { 'User-Agent': req.headers['user-agent'] } : {}),
+        }, body: form, signal: upstreamController.signal,
+      });
+      if (!upstream.ok) {
+        await upstream.text(); // Drain the failed response before trying another key/provider.
+        finalMessage = `Image provider returned HTTP ${upstream.status}.`;
+        recordAttempt(provider, index, 'failed', `HTTP ${upstream.status}`, Date.now() - attemptStarted);
+        if ([429, 503].includes(upstream.status) && !await honorRetryAfter(upstream.headers, upstreamController.signal)) {
+          await persistOutcome('failed', 499, provider.name, 'Client disconnected before retry.');
+          return;
+        }
+        continue;
+      }
+      const contentType = upstream.headers.get('content-type') || 'application/json';
+      const body = await upstream.text();
+      let parsed: any;
+      try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+      if (Array.isArray(parsed?.data)) imageCount = parsed.data.length;
+      recordAttempt(provider, index, 'success', 'Image edit completed', Date.now() - attemptStarted);
       await persistOutcome('success', upstream.status, finalProvider);
       if (parsed !== undefined) return res.status(upstream.status).json(parsed);
       return res.status(upstream.status).type(contentType).send(body);
