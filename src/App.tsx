@@ -215,6 +215,7 @@ export default function App() {
   }
   function linkClick(path: string) { return (event: React.MouseEvent<HTMLAnchorElement>) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(path); }; }
 
+  if (page === 'Images') return <ImagesPage navigate={navigate} />;
   return <div className="app-shell">
     <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
       <a href="/" className="brand brand-link" onClick={linkClick('/')}><span className="brand-mark"><Route size={20} strokeWidth={2.4} /></span><span>multi<span className="brand-light">router</span></span><span className="brand-beta">BETA</span></a>
@@ -243,7 +244,6 @@ export default function App() {
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
         {page === 'Chat' && <ChatPage />}
-        {page === 'Images' && <ImagesPage navigate={navigate} />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
     </main>
@@ -691,13 +691,11 @@ function ChatPage() {
 }
 
 type GeneratedImage = { url?: string; b64_json?: string; revised_prompt?: string };
-type StudioMode = 'generate' | 'edit';
 type StudioMessage = {
   id: string;
   role: 'user' | 'assistant';
+  kind: 'generate' | 'edit';
   prompt: string;
-  mode: StudioMode;
-  size?: string;
   source?: string;
   sourceName?: string;
   status?: 'pending' | 'done' | 'error';
@@ -705,11 +703,14 @@ type StudioMessage = {
   error?: string;
 };
 
-const IMAGE_SIZES = [
-  { value: '1024x1024', label: 'Square · 1024 × 1024' },
-  { value: '1024x1536', label: 'Portrait · 1024 × 1536' },
-  { value: '1536x1024', label: 'Landscape · 1536 × 1024' },
-  { value: '512x512', label: 'Small · 512 × 512' },
+function toImageUrl(image: GeneratedImage) {
+  return image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : '');
+}
+
+const SAMPLE_PROMPTS = [
+  'A sunlit ceramic workshop shelf, portrait 4:5',
+  'A neon-soaked cyberpunk city street, wide cinematic 21:9',
+  'A cozy cabin fire inside a misty forest, square',
 ];
 
 function readImageFile(file: File): Promise<string> {
@@ -726,12 +727,12 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [model, setModel] = useState('');
   const [messages, setMessages] = useState<StudioMessage[]>([]);
   const [input, setInput] = useState('');
-  const [mode, setMode] = useState<StudioMode>('generate');
-  const [size, setSize] = useState('1024x1024');
-  const [sourceImage, setSourceImage] = useState<{ name: string; url: string } | null>(null);
   const [loadingModels, setLoadingModels] = useState(true);
   const [sending, setSending] = useState(false);
   const [modelError, setModelError] = useState('');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sourceImage, setSourceImage] = useState<{ name: string; url: string } | null>(null);
+  const [drawerPrompt, setDrawerPrompt] = useState('');
   const [dropActive, setDropActive] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const requestController = useRef<AbortController | null>(null);
@@ -751,40 +752,35 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
 
-  async function attachFile(file: File | null | undefined) {
+  const attachFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
-      setModelError('Only image files can be attached to an edit.');
+      setModelError('Only image files can be attached.');
       return;
     }
     try {
       const url = await readImageFile(file);
       setSourceImage({ name: file.name, url });
       setModelError('');
+      setDrawerOpen(true);
     } catch (cause) {
       setModelError(cause instanceof Error ? cause.message : 'Could not read the image file.');
     }
-  }
+  }, []);
 
   function handleDrop(event: React.DragEvent) {
     event.preventDefault();
     dragDepth.current = 0;
     setDropActive(false);
     if (sending) return;
-    const file = event.dataTransfer.files?.[0];
-    if (file) {
-      setMode('edit');
-      void attachFile(file);
-    }
+    void attachFile(event.dataTransfer.files?.[0]);
   }
 
-  async function runImageRequest(opts: { prompt: string; messageId: string; sourceUrl?: string; sourceName?: string; mode: StudioMode; size?: string; controller: AbortController }) {
-    const { prompt, messageId, sourceUrl, mode: runMode, size: runSize, controller } = opts;
-    const endpoint = runMode === 'edit' ? '/v1/images/edits' : '/v1/images/generations';
+  async function runImageRequest(opts: { kind: 'generate' | 'edit'; prompt: string; messageId: string; source?: string; controller: AbortController }) {
+    const { kind, prompt, messageId, source, controller } = opts;
+    const endpoint = kind === 'edit' ? '/v1/images/edits' : '/v1/images/generations';
     const body: Record<string, unknown> = { model, prompt };
-    if (runMode === 'edit') body.image = sourceUrl;
-    if (runMode === 'generate') body.size = runSize;
-    body.n = 1;
+    if (kind === 'edit') body.image = source;
     try {
       const response = await gatewayFetch(endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
@@ -805,61 +801,68 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     }
   }
 
-  function launchRun(prompt: string, runMode: StudioMode, sourceUrl: string | undefined, sourceName: string | undefined, runSize: string | undefined) {
+  function launchRun(kind: 'generate' | 'edit', prompt: string, source?: string, sourceName?: string) {
     const userId = crypto.randomUUID();
     const assistantId = crypto.randomUUID();
-    const userLine: StudioMessage = { id: userId, role: 'user', prompt, mode: runMode, size: runMode === 'generate' ? runSize : undefined, source: sourceUrl, sourceName };
-    const assistantLine: StudioMessage = { id: assistantId, role: 'assistant', prompt, mode: runMode, source: sourceUrl, sourceName, status: 'pending', size: runMode === 'generate' ? runSize : undefined };
+    const userLine: StudioMessage = { id: userId, role: 'user', kind, prompt, source, sourceName };
+    const assistantLine: StudioMessage = { id: assistantId, role: 'assistant', kind, prompt, source, status: 'pending' };
     setMessages((current) => [...current, userLine, assistantLine]);
     setSending(true);
     const controller = new AbortController();
     requestController.current = controller;
-    void runImageRequest({ prompt, messageId: assistantId, sourceUrl, sourceName, mode: runMode, size: runSize, controller });
+    void runImageRequest({ kind, prompt, messageId: assistantId, source, controller });
+  }
+
+  function editImageFromDrawer(event?: React.FormEvent) {
+    event?.preventDefault();
+    const prompt = drawerPrompt.trim();
+    if (!sourceImage || !prompt || !model || sending) return;
+    launchRun('edit', prompt, sourceImage.url, sourceImage.name);
+    setDrawerOpen(false);
+    setDrawerPrompt('');
+    setSourceImage(null);
+  }
+
+  function editImageFromThread(image: GeneratedImage) {
+    const source = toImageUrl(image);
+    if (!source || sending) return;
+    setSourceImage({ name: 'Generated image', url: source });
+    setDrawerPrompt('');
+    setDrawerOpen(true);
   }
 
   function sendMessage(event?: React.FormEvent) {
     event?.preventDefault();
     const prompt = input.trim();
     if (!model || sending || !prompt) return;
-    if (mode === 'edit' && !sourceImage) return;
-    launchRun(prompt, mode, sourceImage?.url, sourceImage?.name, size);
+    launchRun('generate', prompt);
     setInput('');
-    setSourceImage(null);
   }
 
   function rerunMessage(message: StudioMessage) {
     if (sending) return;
-    launchRun(message.prompt, message.mode, message.source, message.sourceName, message.size);
-  }
-
-  function switchMode(next: StudioMode) {
-    if (next === 'generate') setSourceImage(null);
-    setMode(next);
+    launchRun(message.kind, message.prompt, message.source, message.sourceName);
   }
 
   function stopRequest() { requestController.current?.abort(); }
-  function clearConversation() { if (sending) return; setMessages([]); setSourceImage(null); setInput(''); }
+  function clearConversation() { if (sending) return; setMessages([]); setSourceImage(null); setDrawerPrompt(''); setInput(''); }
 
   const selected = models.find((item) => item.id === model);
-  const editBlocked = mode === 'edit' && !sourceImage;
-  return <><PageHeading eyebrow="LOCAL IMAGE STUDIO" title="Images" subtitle="Generate images and edit existing ones through your local OpenAI-compatible gateway." action={sending
-    ? <button className="button button-secondary" onClick={stopRequest}><X size={15}/> Stop request</button>
-    : <button className="button button-secondary" onClick={clearConversation} disabled={!messages.length}><Trash2 size={15}/> Clear conversation</button>} />
-    <section className="panel chat-playground image-studio">
-      <div className="chat-toolbar">
-        <label><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · failover pool' : ''}</option>)}</select></label>
-        <div className="studio-mode" role="tablist" aria-label="Image mode">
-          <button role="tab" aria-selected={mode === 'generate'} className={mode === 'generate' ? 'active' : ''} onClick={() => switchMode('generate')} disabled={sending}><Sparkles size={14}/> Generate</button>
-          <button role="tab" aria-selected={mode === 'edit'} className={mode === 'edit' ? 'active' : ''} onClick={() => switchMode('edit')} disabled={sending}><Pencil size={14}/> Edit</button>
-        </div>
-        <button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>
-        {selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}
+  return <section className="image-screen">
+    <header className="image-screen-topbar">
+      <button className="button button-secondary image-back" onClick={() => navigate('/')}><ArrowLeft size={16}/> Dashboard</button>
+      <div className="image-title"><span>Image Studio</span>{selected && <small>{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</small>}</div>
+      <div className="image-top-actions">
+        <label className="image-model-select"><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
+        <button className="image-attach-btn" aria-label="Attach a personal image" title="Attach a personal image" onClick={() => fileInputRef.current?.click()} disabled={sending}><Plus size={22}/></button>
+        <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
       </div>
-      {modelError && <div className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
-      {!loadingModels && !models.length && !modelError && <div className="chat-empty image-model-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
-      {loadingModels && !models.length && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Finding image-capable models…</div>}
+    </header>
+    {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
+    {!loadingModels && !models.length && !modelError && <div className="chat-empty image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
+    {!(!loadingModels && !models.length && !modelError) &&
       <div
-        className={`image-thread chat-messages ${dropActive ? 'drop-active' : ''}`}
+        className={`image-thread ${dropActive ? 'drop-active' : ''}`}
         onDragEnter={() => { if (!sending) { dragDepth.current += 1; setDropActive(true); } }}
         onDragOver={(event) => event.preventDefault()}
         onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDropActive(false); }}
@@ -868,29 +871,30 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
         {messages.length === 0 && !loadingModels && models.length > 0 &&
           <div className="chat-welcome">
             <div className="chat-welcome-icon"><ImageIcon size={22}/></div>
-            <h2>Create or refine an image</h2>
-            <p>{mode === 'generate' ? 'Describe what you want to generate and send it to the selected image model.' : 'Upload an image, describe the edit, and send it to the selected image model. Drop a file anywhere on this panel to attach it.'}</p>
-            <button onClick={() => switchMode(mode === 'generate' ? 'edit' : 'generate')}>{mode === 'generate' ? 'Switch to Edit' : 'Switch to Generate'} <ArrowRight size={14}/></button>
+            <h2>What will you create?</h2>
+            <p>Tell me the image you want. Include the size or aspect ratio you want in your prompt (e.g. “wide cinematic 21:9” or “portrait 4:5”) — that’s what the model will generate.</p>
+            <div className="image-samples">{SAMPLE_PROMPTS.map((sample) => <button key={sample} className="image-sample" onClick={() => setInput(sample)}>{sample}</button>)}</div>
           </div>
         }
         {messages.map((message) => message.role === 'user'
           ? (
             <article key={message.id} className="chat-message user">
-              <span className="chat-message-role">You · {message.mode === 'edit' ? 'Edit image' : 'Generate image'}</span>
-              {message.source && <img className="studio-source-thumb" src={message.source} alt={message.sourceName || 'Attached source image'}/>}
+              <span className="chat-message-role">You · {message.kind === 'edit' ? 'Edit image' : 'Generate image'}</span>
+              {message.source && <img className="image-source-thumb" src={message.source} alt={message.sourceName || 'Source image'}/>}
               <div className="chat-message-content">{message.prompt}</div>
             </article>
           )
           : (
             <article key={message.id} className="chat-message assistant">
-              <span className="chat-message-role">Assistant{message.mode === 'edit' ? ' · edit' : ''}{message.size ? ` · ${message.size.split('x')[0]}×${message.size.split('x')[1]}` : ''}</span>
-              {message.status === 'pending' && <div className="chat-typing"><i/><i/><i/> {message.mode === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
-              {message.status === 'error' && <div className="chat-error studio-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
+              <span className="chat-message-role">Assistant{message.kind === 'edit' ? ' · edit' : ' · generate'}</span>
+              {message.status === 'pending' && <div className="chat-typing"><i/><i/><i/> {message.kind === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
+              {message.status === 'error' && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
               {message.status === 'done' && message.images?.map((image, index) => {
-                const src = image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : '');
+                const src = toImageUrl(image);
                 return (
                   <div className="studio-image-frame" key={`${message.id}-${index}`}>
                     {src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="studio-image-fallback">No preview available for this response.</div>}
+                    {src && <button className="studio-image-edit" onClick={() => editImageFromThread(image)}><Pencil size={13}/> Edit</button>}
                     {image.revised_prompt && <p className="studio-image-caption">{image.revised_prompt}</p>}
                     {src && <a className="button button-secondary studio-image-download" href={src} download={`multi-router-image-${index + 1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}
                   </div>
@@ -902,23 +906,53 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
         )}
         <div ref={endRef}/>
       </div>
-      {dropActive && <div className="studio-drop-overlay"><ImageIcon size={22}/><span>Drop image to attach for editing</span></div>}
-      <form className="chat-composer" onSubmit={(event) => void sendMessage(event)}>
-        <div className="studio-composer-top">
-          {mode === 'edit' && (
-            sourceImage
-              ? <div className="studio-source"><img src={sourceImage.url} alt="Attached source image"/><div><strong>{sourceImage.name}</strong><span>{Math.round(sourceImage.url.length / 1024)} KB base64</span></div><button type="button" className="icon-button" aria-label="Remove attached image" onClick={() => setSourceImage(null)}><X size={15}/></button></div>
-              : <button type="button" className="studio-upload" onClick={() => fileInputRef.current?.click()}><Plus size={16}/> Attach an image to edit<small>Drop a file anywhere on the panel, or click to choose one</small></button>
-          )}
-          {mode === 'generate' && <label className="studio-size">Size<select value={size} onChange={(event) => setSize(event.target.value)} disabled={sending}>{IMAGE_SIZES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label>}
-          <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
-        </div>
-        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder={mode === 'edit' ? 'Describe the edit, e.g. “make it a studio shot with neon backlight”…' : 'Describe the image you want to generate…'} disabled={!model || sending || (mode === 'edit' && editBlocked)} rows={2}/>
-        <div><span>{mode === 'edit' ? (editBlocked ? 'Attach an image to edit it' : 'Enter to edit · Shift+Enter for new line') : 'Enter to send · Shift+Enter for new line'}</span><button className="button button-primary" disabled={!input.trim() || !model || sending || editBlocked}>{sending ? <LoaderCircle size={16} className="spin"/> : <ImageIcon size={16}/>}{sending ? (mode === 'edit' ? 'Editing…' : 'Generating…') : (mode === 'edit' ? 'Edit image' : 'Generate image')}</button></div>
-      </form>
-      <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts are sent to the chosen provider, but are not stored in local reports or activity logs.</span></div>
-    </section>
-  </>;
+    }
+    {dropActive && <div className="image-drop-overlay"><ImageIcon size={24}/><span>Drop to attach and edit this image</span></div>}
+    <form className="image-composer" onSubmit={(event) => void sendMessage(event)}>
+      <div className="image-composer-row">
+        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels} rows={1}/>
+        {sending
+          ? <button type="button" className="button button-secondary" onClick={stopRequest}><X size={15}/> Stop</button>
+          : <button type="submit" className="button button-primary" disabled={!input.trim() || !model || !models.length || loadingModels}><ImageIcon size={16}/> Generate</button>}
+      </div>
+      <p className="image-composer-hint">Enter to send · Shift+Enter for a new line</p>
+      <div className="image-privacy"><LockKeyhole size={13}/><span>Prompts and attached images go to the chosen provider, but are not stored in local reports or activity logs.</span></div>
+      {messages.length > 0 && (
+        <button type="button" className="image-clear" onClick={clearConversation} disabled={sending}><Trash2 size={13}/> Clear conversation</button>
+      )}
+    </form>
+    {drawerOpen && (
+      <>
+        <button className="image-drawer-scrim" aria-label="Close editor" onClick={() => setDrawerOpen(false)}/>
+        <aside className="image-drawer" aria-label="Edit image" onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
+          <div className="image-drawer-header">
+            <div><strong>Edit image</strong><span>Describe the edit and apply it.</span></div>
+            <button className="icon-button" aria-label="Close editor" onClick={() => setDrawerOpen(false)}><X size={18}/></button>
+          </div>
+          <div className="image-drawer-body">
+            {sourceImage ? (
+              <>
+                <figure className="image-drawer-preview">
+                  <img src={sourceImage.url} alt={sourceImage.name || 'Source image'}/>
+                  <figcaption>{sourceImage.name}</figcaption>
+                </figure>
+                <form className="image-drawer-form" onSubmit={(event) => void editImageFromDrawer(event)}>
+                  <label className="field-label">What should I change?<textarea value={drawerPrompt} onChange={(event) => setDrawerPrompt(event.target.value)} placeholder="e.g. Make the sky golden, add a small lantern…" disabled={sending} rows={4}/></label>
+                  <button className="button button-primary image-drawer-send" disabled={!drawerPrompt.trim() || !model || sending}><Pencil size={15}/> Apply edit</button>
+                  <button type="button" className="button button-quiet image-drawer-remove" onClick={() => { setSourceImage(null); setDrawerPrompt(''); }} disabled={sending}><Trash2 size={14}/> Remove image</button>
+                </form>
+              </>
+            ) : (
+              <div className="image-drawer-empty">
+                <button type="button" className="image-drawer-attach" onClick={() => fileInputRef.current?.click()}><Plus size={26}/><strong>Attach a personal image</strong><span>Drop an image anywhere on this screen, or click to choose a file.</span></button>
+              </div>
+            )}
+          </div>
+          {sourceImage && <div className="image-drawer-footer"><LockKeyhole size={13}/><span>Edits are sent to the chosen provider and are not stored in local reports.</span></div>}
+        </aside>
+      </>
+    )}
+  </section>;
 }
 
 function ActivityPage({ activity }: { activity: Activity[] }) {
