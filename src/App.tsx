@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BarChart3, Boxes, Check, CheckCircle2,
-  ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
+  ChevronLeft, ChevronRight, ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
   Gauge, Image as ImageIcon, Images as ImagesIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
-  MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal,
+  MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal, ArrowUpDown, Link2, Maximize2,
   Pencil, Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 
@@ -734,6 +734,32 @@ function updateMessage(threads: StudioThreadRecord[], messageId: string, updater
   return threads.map((thread) => ({ ...thread, messages: thread.messages.map((message) => message.id === messageId ? updater(message) : message) }));
 }
 
+function threadTitle(thread: StudioThreadRecord | undefined): string {
+  if (!thread) return 'New conversation';
+  const firstUser = thread.messages.find((message) => message.role === 'user');
+  const prompt = firstUser?.prompt.trim();
+  if (!prompt) return 'Untitled conversation';
+  return prompt.length > 56 ? `${prompt.slice(0, 56)}…` : prompt;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* fall through */ }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch { return false; }
+}
+
 function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [models, setModels] = useState<ChatModel[]>([]);
   const [model, setModel] = useState('');
@@ -748,6 +774,10 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [drawerPrompt, setDrawerPrompt] = useState('');
   const [dropActive, setDropActive] = useState(false);
   const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [imageCount, setImageCount] = useState(1);
+  const [copiedAction, setCopiedAction] = useState<string | null>(null);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const requestController = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -797,6 +827,29 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
 
   const messages: StudioMessageRecord[] = (threads?.find((thread) => thread.id === activeThreadId)?.messages) ?? [];
 
+  const previewImages = useMemo(
+    () => (threads?.find((thread) => thread.id === activeThreadId)?.messages ?? []).flatMap((message) => (message.images ?? []).map((image) => ({ image, message }))),
+    [threads, activeThreadId],
+  );
+
+  useEffect(() => {
+    if (previewIndex === null || !previewImages.length) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPreviewIndex(null);
+      else if (event.key === 'ArrowLeft') setPreviewIndex((current) => (current === null ? null : (current - 1 + previewImages.length) % previewImages.length));
+      else if (event.key === 'ArrowRight') setPreviewIndex((current) => (current === null ? null : (current + 1) % previewImages.length));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewIndex, previewImages.length]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setSidebarOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sidebarOpen]);
+
   const attachFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) { setModelError('Only image files can be attached.'); return; }
@@ -827,9 +880,9 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     return assistantResp.message;
   }
 
-  function runRequest(controller: AbortController, assistantMessage: StudioMessageRecord, source: string | undefined, kind: 'generate' | 'edit', prompt: string) {
+  function runRequest(controller: AbortController, assistantMessage: StudioMessageRecord, source: string | undefined, kind: 'generate' | 'edit', prompt: string, n: number) {
     const endpoint = kind === 'edit' ? '/v1/images/edits' : '/v1/images/generations';
-    const body: Record<string, unknown> = { model, prompt };
+    const body: Record<string, unknown> = { model, prompt, n };
     if (kind === 'edit') body.image = source;
     setActiveAssistantId(assistantMessage.id);
     void (async () => {
@@ -881,7 +934,7 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
         setSending(false);
         return;
       }
-      runRequest(controller, assistantMessage, source, kind, prompt);
+      runRequest(controller, assistantMessage, source, kind, prompt, imageCount);
     } catch (cause) {
       setModelError(cause instanceof Error ? cause.message : 'Could not save the conversation locally.');
       if (requestController.current === controller) requestController.current = null;
@@ -938,84 +991,176 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
 
   function stopRequest() { requestController.current?.abort(); }
 
-  const selected = models.find((item) => item.id === model);
+  async function copyAction(key: string, text: string) {
+    const ok = await copyText(text);
+    if (ok) { setCopiedAction(key); window.setTimeout(() => setCopiedAction((current) => current === key ? null : current), 1500); }
+  }
+
+  const sortedThreads = [...(threads ?? [])].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const studioLoading = threads === null;
+  const noModels = !studioLoading && !loadingModels && !models.length && !modelError;
+  const preview = previewIndex === null ? null : previewImages[Math.min(previewIndex, previewImages.length - 1)] ?? null;
+  const previewSrc = preview ? imageUrlOf(preview.image) : '';
+
   return <section className="image-screen">
-    <header className="image-screen-topbar">
-      <button className="button button-secondary image-back" onClick={() => navigate('/')}><ArrowLeft size={16}/> Dashboard</button>
-      <div className="image-title"><span>Image Studio</span>{selected && <small>{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</small>}</div>
-      <div className="image-top-actions">
-        <button className="button button-quiet image-library-btn" onClick={() => navigate('/library')}><ImagesIcon size={15}/> Library</button>
-        <label className="image-model-select"><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
-        <button className="image-attach-btn" aria-label="Attach a personal image" title="Attach a personal image" onClick={() => fileInputRef.current?.click()} disabled={sending}><Plus size={22}/></button>
-        <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
+    <aside className={`image-sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Conversations">
+      <div className="image-sidebar-head">
+        <div className="image-sidebar-brand">
+          <span className="image-sidebar-brand-mark"><ImageIcon size={17}/></span>
+          <span className="image-sidebar-brand-text"><strong>Image Studio</strong><small>Local media · this app only</small></span>
+        </div>
+        <button className="icon-button image-sidebar-close" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)}><X size={17}/></button>
       </div>
-    </header>
-    {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
-    {studioLoading && <div className="image-screen-loading"><LoaderCircle size={20} className="spin"/> Loading your studio…</div>}
-    {!studioLoading && !loadingModels && !models.length && !modelError && <div className="chat-empty image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
-    {!studioLoading && !(!loadingModels && !models.length && !modelError) &&
-      <div
-        className={`image-thread ${dropActive ? 'drop-active' : ''}`}
-        onDragEnter={() => { if (!sending) { dragDepth.current += 1; setDropActive(true); } }}
-        onDragOver={(event) => event.preventDefault()}
-        onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDropActive(false); }}
-        onDrop={handleDrop}
-      >
-        {messages.length === 0 && !loadingModels && models.length > 0 &&
-          <div className="chat-welcome">
-            <div className="chat-welcome-icon"><ImageIcon size={22}/></div>
-            <h2>What will you create?</h2>
-            <p>Tell me the image you want. Include the size or aspect ratio you want in your prompt (e.g. “wide cinematic 21:9” or “portrait 4:5”) — that’s what the model will generate.</p>
-            <div className="image-samples">{SAMPLE_PROMPTS.map((sample) => <button key={sample} className="image-sample" onClick={() => setInput(sample)}>{sample}</button>)}</div>
+      <button className="image-sidebar-new" disabled={sending} onClick={() => { setActiveThreadId(null); setPreviewIndex(null); setSidebarOpen(false); }}><Plus size={15}/> New conversation</button>
+      <div className="image-sidebar-label">Conversations</div>
+      <div className="image-sidebar-list">
+        {sortedThreads.length === 0 && <p className="image-sidebar-empty">No conversations yet — ask for an image to start one.</p>}
+        {sortedThreads.map((thread) => (
+          <button key={thread.id} type="button" disabled={sending} className={`image-sidebar-item ${thread.id === activeThreadId ? 'active' : ''}`} onClick={() => { setActiveThreadId(thread.id); setPreviewIndex(null); setSidebarOpen(false); }}>
+            <span className="image-sidebar-item-title">{threadTitle(thread)}</span>
+            <span className="image-sidebar-item-meta">{thread.messages.length} message{thread.messages.length === 1 ? '' : 's'} · {timeAgo(thread.createdAt)}</span>
+          </button>
+        ))}
+      </div>
+      <div className="image-sidebar-foot">
+        <button className="image-sidebar-link" onClick={() => navigate('/library')}><ImagesIcon size={14}/> Library</button>
+        <button className="image-sidebar-link" onClick={() => navigate('/')}><LayoutDashboard size={14}/> Dashboard</button>
+        <button className="image-sidebar-link image-sidebar-clear" disabled={!activeThreadId || sending} onClick={() => { void clearConversation(); setPreviewIndex(null); }}><Trash2 size={14}/> Clear current</button>
+      </div>
+    </aside>
+    {sidebarOpen && <button className="image-sidebar-scrim" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)}/>}
+
+    <div className="image-main">
+      <header className="image-screen-topbar">
+        <button className="icon-button image-hamburger" aria-label="Open conversation list" onClick={() => setSidebarOpen(true)}><Menu size={19}/></button>
+        <button className="button button-secondary image-back" onClick={() => navigate('/')}><ArrowLeft size={15}/><span className="image-back-label">Dashboard</span></button>
+        <div className="image-top-actions">
+          <label className="image-model-select"><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
+        </div>
+      </header>
+      {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
+      {studioLoading ? (
+        <div className="image-screen-loading"><LoaderCircle size={20} className="spin"/> Loading your studio…</div>
+      ) : noModels ? (
+        <div className="image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>
+      ) : (
+        <>
+          <div
+            className={`image-thread ${dropActive ? 'drop-active' : ''}`}
+            onDragEnter={() => { if (!sending) { dragDepth.current += 1; setDropActive(true); } }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDropActive(false); }}
+            onDrop={handleDrop}
+          >
+          <div className="image-thread-inner">
+            {messages.length === 0 ? (
+              <div className="chat-welcome">
+                <div className="chat-welcome-icon"><ImageIcon size={24}/></div>
+                <h2>What will you create?</h2>
+                <p>Tell me the image you want. Include the size or aspect ratio in your prompt (e.g. “wide cinematic 21:9” or “portrait 4:5”) — that’s what the model will generate.</p>
+                <div className="image-samples">{SAMPLE_PROMPTS.map((sample) => <button key={sample} className="image-sample" onClick={() => setInput(sample)}>{sample}</button>)}</div>
+              </div>
+            ) : (
+              messages.map((message) => message.role === 'user'
+                ? (
+                  <article key={message.id} className="chat-message user">
+                    <span className="chat-message-role">You · {message.kind === 'edit' ? 'Edit image' : 'Generate image'}</span>
+                    {message.source && <img className="image-source-thumb" src={message.source} alt={message.sourceName || 'Source image'}/>}
+                    <div className="chat-message-content">{message.prompt}</div>
+                  </article>
+                )
+                : (
+                  <article key={message.id} className="chat-message assistant">
+                    <span className="chat-message-role">Assistant{message.kind === 'edit' ? ' · edit' : ' · generate'}</span>
+                    {message.status === 'pending' && message.id === activeAssistantId && <div className="chat-typing"><i/><i/><i/> {message.kind === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
+                    {message.status === 'pending' && message.id !== activeAssistantId && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>Generation was interrupted — the page was reloaded before it finished.</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
+                    {message.status === 'error' && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
+                    {message.status === 'done' && message.images?.length ? (
+                      <div className={`image-grid ${message.images.length > 1 ? 'is-grid' : ''}`}>
+                        {message.images.map((image, index) => {
+                          const src = imageUrlOf(image);
+                          const imageIndex = previewImages.findIndex((item) => item.image.id === image.id);
+                          return (
+                            <figure className="studio-image-frame" key={`${message.id}-${index}`}>
+                              {src ? (
+                                <button type="button" className="studio-image-frame-btn" onClick={() => imageIndex >= 0 && setPreviewIndex(imageIndex)} aria-label={`Preview image ${index + 1}`}>
+                                  <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`} loading="lazy"/>
+                                  <span className="studio-image-frame-cta"><Maximize2 size={13}/> Preview</span>
+                                </button>
+                              ) : <div className="studio-image-fallback">No preview available for this response.</div>}
+                              {src && <button className="studio-image-edit" onClick={() => editImageFromThread(image)}><Pencil size={12}/> Edit</button>}
+                              {image.revised_prompt && <figcaption className="studio-image-caption">{image.revised_prompt}</figcaption>}
+                            </figure>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    {message.status === 'done' && <div className="studio-message-actions">
+                      <button className="text-button" onClick={() => void copyAction(`prompt-${message.id}`, message.prompt)}>{copiedAction === `prompt-${message.id}` ? <Check size={12}/> : <Copy size={12}/>} {copiedAction === `prompt-${message.id}` ? 'Copied' : 'Copy prompt'}</button>
+                      {message.images?.some((image) => image.url && /^https?:\/\//i.test(image.url ?? '')) && <button className="text-button" onClick={() => void copyAction(`url-${message.id}`, message.images!.find((image) => image.url && /^https?:\/\//i.test(image.url ?? ''))?.url ?? '')}>{copiedAction === `url-${message.id}` ? <Check size={12}/> : <Link2 size={12}/>} {copiedAction === `url-${message.id}` ? 'Copied' : 'Copy link'}</button>}
+                      <button className="text-button" onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run this prompt</button>
+                    </div>}
+                  </article>
+                )
+              )
+            )}
+            <div ref={endRef}/>
           </div>
-        }
-        {messages.map((message) => message.role === 'user'
-          ? (
-            <article key={message.id} className="chat-message user">
-              <span className="chat-message-role">You · {message.kind === 'edit' ? 'Edit image' : 'Generate image'}</span>
-              {message.source && <img className="image-source-thumb" src={message.source} alt={message.sourceName || 'Source image'}/>}
-              <div className="chat-message-content">{message.prompt}</div>
-            </article>
-          )
-          : (
-            <article key={message.id} className="chat-message assistant">
-              <span className="chat-message-role">Assistant{message.kind === 'edit' ? ' · edit' : ' · generate'}</span>
-              {message.status === 'pending' && message.id === activeAssistantId && <div className="chat-typing"><i/><i/><i/> {message.kind === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
-              {message.status === 'pending' && message.id !== activeAssistantId && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>Generation was interrupted — the page was reloaded before it finished.</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
-              {message.status === 'error' && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
-              {message.status === 'done' && message.images?.map((image, index) => {
-                const src = imageUrlOf(image);
-                return (
-                  <div className="studio-image-frame" key={`${message.id}-${index}`}>
-                    {src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="studio-image-fallback">No preview available for this response.</div>}
-                    {src && <button className="studio-image-edit" onClick={() => editImageFromThread(image)}><Pencil size={13}/> Edit</button>}
-                    {image.revised_prompt && <p className="studio-image-caption">{image.revised_prompt}</p>}
-                    {src && <a className="button button-secondary studio-image-download" href={src} download={`multi-router-image-${index + 1}.png`} target="_blank" rel="noreferrer">Open / download image</a>}
-                  </div>
-                );
-              })}
-              {message.status === 'done' && <div className="studio-message-actions"><button className="text-button" onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run this prompt</button></div>}
-            </article>
-          )
-        )}
-        <div ref={endRef}/>
-      </div>
-    }
-    {dropActive && <div className="image-drop-overlay"><ImageIcon size={24}/><span>Drop to attach and edit this image</span></div>}
-    <form className="image-composer" onSubmit={(event) => void sendMessage(event)}>
-      <div className="image-composer-row">
-        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels || studioLoading} rows={1}/>
-        {sending
-          ? <button type="button" className="button button-secondary" onClick={stopRequest}><X size={15}/> Stop</button>
-          : <button type="submit" className="button button-primary" disabled={!input.trim() || !model || !models.length || loadingModels || studioLoading}><ImageIcon size={16}/> Generate</button>}
-      </div>
-      <p className="image-composer-hint">Enter to send · Shift+Enter for a new line · Sizes go in the prompt</p>
-      <div className="image-privacy"><LockKeyhole size={13}/><span>Prompts and attached images go to the chosen provider. History is stored locally and shown only in this app.</span></div>
-      {messages.length > 0 && (
-        <button type="button" className="image-clear" onClick={clearConversation} disabled={sending}><Trash2 size={13}/> Clear conversation</button>
+          </div>
+          <form className="image-composer" onSubmit={(event) => void sendMessage(event)}>
+            <div className="image-count-row">
+              <span className="image-count-label">Images</span>
+              <div className="image-count" role="group" aria-label="Number of images">
+                {[1, 2, 3, 4].map((n) => <button key={n} type="button" className={n === imageCount ? 'active' : ''} onClick={() => setImageCount(n)} disabled={sending} aria-pressed={n === imageCount}>{n}</button>)}
+              </div>
+            </div>
+            <div className="image-composer-shell">
+              <button type="button" className="image-composer-attach" aria-label="Attach a personal image" title="Attach a personal image" onClick={() => fileInputRef.current?.click()} disabled={sending}><Plus size={19}/></button>
+              <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels || studioLoading} rows={1}/>
+              {sending
+                ? <button type="button" className="button button-secondary image-composer-send" onClick={stopRequest}><X size={15}/> Stop</button>
+                : <button type="submit" className="button button-primary image-composer-send" disabled={!input.trim() || !model || !models.length || loadingModels || studioLoading}><ImageIcon size={16}/> Generate</button>}
+            </div>
+            <p className="image-composer-hint">Enter to send · Shift+Enter for a new line · Sizes go in the prompt</p>
+            <div className="image-privacy"><LockKeyhole size={13}/><span>Prompts and attached images go to the chosen provider. History is stored locally and shown only in this app.</span></div>
+            <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
+          </form>
+        </>
       )}
-    </form>
+    </div>
+
+    {dropActive && <div className="image-drop-overlay"><ImageIcon size={24}/><span>Drop to attach and edit this image</span></div>}
+
+    {preview && previewSrc !== '' && (
+      <div className="studio-preview-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewIndex(null); }}>
+        <div className="studio-preview" role="dialog" aria-modal="true" aria-label="Image preview">
+          <div className="studio-preview-bar">
+            <span className="studio-preview-count">{(previewIndex ?? 0) + 1} / {previewImages.length}</span>
+            <span className="studio-preview-kind">{preview.message.kind === 'edit' ? 'Edit' : 'Generate'}</span>
+            <div className="studio-preview-bar-actions">
+              <a className="studio-preview-btn" aria-label="Download image" title="Download image" href={previewSrc} download={`multi-router-image.png`} target="_blank" rel="noreferrer"><ArrowDown size={15}/></a>
+              <button className="studio-preview-btn" aria-label="Copy prompt" title="Copy prompt" onClick={() => void copyAction(`preview-prompt-${preview.image.id}`, preview.message.prompt)}>{copiedAction === `preview-prompt-${preview.image.id}` ? <Check size={15}/> : <Copy size={15}/>}</button>
+              {preview.image.url && /^https?:\/\//i.test(preview.image.url) && <button className="studio-preview-btn" aria-label="Copy link" title="Copy link" onClick={() => void copyAction(`preview-url-${preview.image.id}`, preview.image.url!)}>{copiedAction === `preview-url-${preview.image.id}` ? <Check size={15}/> : <Link2 size={15}/>}</button>}
+              <button className="studio-preview-btn" aria-label="Edit this image" title="Edit this image" onClick={() => { setPreviewIndex(null); editImageFromThread(preview.image); }}><Pencil size={15}/></button>
+              <button className="icon-button studio-preview-close" aria-label="Close preview" onClick={() => setPreviewIndex(null)}><X size={17}/></button>
+            </div>
+          </div>
+          <div className="studio-preview-stage" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewIndex(null); }}>
+            <img src={previewSrc} alt={preview.image.revised_prompt || preview.message.prompt} onClick={() => setPreviewIndex(null)}/>
+          </div>
+          <div className="studio-preview-foot">
+            {previewImages.length > 1 && (
+              <div className="studio-preview-nav">
+                <button className="studio-preview-btn" aria-label="Previous image" onClick={() => setPreviewIndex((current) => (current === null ? null : (current - 1 + previewImages.length) % previewImages.length))}><ChevronLeft size={16}/></button>
+                <button className="studio-preview-btn" aria-label="Next image" onClick={() => setPreviewIndex((current) => (current === null ? null : (current + 1) % previewImages.length))}><ChevronRight size={16}/></button>
+              </div>
+            )}
+            <div className="studio-preview-caption"><strong>{preview.message.prompt}</strong>{preview.image.revised_prompt && <span>{preview.image.revised_prompt}</span>}</div>
+          </div>
+        </div>
+      </div>
+    )}
+
     {drawerOpen && (
       <>
         <button className="image-drawer-scrim" aria-label="Close editor" onClick={() => setDrawerOpen(false)}/>
@@ -1055,6 +1200,10 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
   const [error, setError] = useState('');
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<'all' | 'generate' | 'edit'>('all');
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
+  const [copiedAction, setCopiedAction] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -1067,10 +1216,13 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
   useEffect(() => { void load(); }, [load]);
 
   const items = useMemo(() => {
-    return (threads ?? [])
+    const needle = query.trim().toLowerCase();
+    const filtered = (threads ?? [])
       .flatMap((thread) => thread.messages.flatMap((message) => (message.images ?? []).map((image) => ({ image, thread, message }))))
-      .sort((a, b) => Date.parse(b.image.createdAt) - Date.parse(a.image.createdAt));
-  }, [threads]);
+      .filter(({ message, image }) => (kindFilter === 'all' || message.kind === kindFilter) && (!needle || message.prompt.toLowerCase().includes(needle) || (image.revised_prompt ?? '').toLowerCase().includes(needle)));
+    filtered.sort((a, b) => sortOrder === 'newest' ? Date.parse(b.image.createdAt) - Date.parse(a.image.createdAt) : Date.parse(a.image.createdAt) - Date.parse(b.image.createdAt));
+    return filtered;
+  }, [threads, query, kindFilter, sortOrder]);
 
   const selectedItem = items.find((item) => item.image.id === selectedImageId) ?? null;
 
@@ -1092,7 +1244,20 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not clear the library.'); }
   }
 
-  return <><PageHeading eyebrow="LOCAL MEDIA" title="Library" subtitle="Every image generated or edited through this gateway. Stored locally on this device — viewable only in this app." action={<div className="library-header-actions"><button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''}/> Refresh</button>{items.length > 0 && <button className="button button-secondary library-clear" onClick={() => void clearLibrary()}><Trash2 size={15}/> Clear all</button>}</div>} />
+  async function copyAction(key: string, text: string) {
+    const ok = await copyText(text);
+    if (ok) { setCopiedAction(key); window.setTimeout(() => setCopiedAction((current) => current === key ? null : current), 1500); }
+  }
+
+  return <><PageHeading eyebrow="LOCAL MEDIA" title="Library"
+ subtitle="Every image generated or edited through this gateway. Stored locally on this device — viewable only in this app." action={<div className="library-header-actions"><button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''}/> Refresh</button>{items.length > 0 && <button className="button button-secondary library-clear" onClick={() => void clearLibrary()}><Trash2 size={15}/> Clear all</button>}</div>} />
+    {!!items.length && <div className="library-toolbar">
+      <div className="search-wrap library-search"><Search size={15}/><input placeholder="Search prompts…" value={query} onChange={(event) => setQuery(event.target.value)}/></div>
+      <div className="library-filter" role="group" aria-label="Filter by kind">
+        {(['all', 'generate', 'edit'] as const).map((kind) => <button key={kind} type="button" className={kindFilter === kind ? 'active' : ''} onClick={() => setKindFilter(kind)}>{kind === 'all' ? 'All' : kind === 'generate' ? 'Generate' : 'Edit'}</button>)}
+      </div>
+      <button className="button button-secondary library-sort" onClick={() => setSortOrder((current) => current === 'newest' ? 'oldest' : 'newest')}><ArrowUpDown size={14}/> {sortOrder === 'newest' ? 'Newest first' : 'Oldest first'}</button>
+    </div>}
     {error && <div className="notice notice-error"><TriangleAlert size={16}/><span>{error}</span><button onClick={() => void load()}>Retry</button></div>}
     {loading && !threads && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Loading your library…</div>}
     {!loading && !items.length && !error && <div className="chat-empty library-empty"><div className="chat-welcome-icon"><ImagesIcon size={22}/></div><h2>No images yet</h2><p>Images you generate or edit in the studio will appear here — and only here.</p><button onClick={() => navigate('/images')}><Pencil size={14}/> Open Image Studio</button></div>}
@@ -1109,7 +1274,10 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
           </div>
           <p className="library-card-prompt" title={message.prompt}>{message.prompt}</p>
           <div className="library-card-actions">
-            <button className="text-button" onClick={() => navigate(`/images?edit=${image.id}`)}><Pencil size={13}/> Edit in studio</button>
+            <button className="text-button" onClick={() => navigate(`/images?edit=${image.id}`)}><Pencil size={13}/> Edit</button>
+            <button className="text-button" onClick={() => void copyAction(`prompt-${image.id}`, message.prompt)}>{copiedAction === `prompt-${image.id}` ? <Check size={13}/> : <Copy size={13}/>} {copiedAction === `prompt-${image.id}` ? 'Copied' : 'Copy prompt'}</button>
+            {image.url && /^https?:\/\//i.test(image.url) && <button className="text-button" onClick={() => void copyAction(`url-${image.id}`, image.url!)}>{copiedAction === `url-${image.id}` ? <Check size={13}/> : <Link2 size={13}/>} {copiedAction === `url-${image.id}` ? 'Copied' : 'Copy link'}</button>}
+            {src && <a className="text-button library-card-download" href={src} download={`multi-router-image.png`} target="_blank" rel="noreferrer"><ImageIcon size={13}/> Download</a>}
             <button className="text-button library-card-delete" onClick={() => void deleteImage(image.id)}><Trash2 size={13}/> Delete</button>
           </div>
         </article>
@@ -1129,6 +1297,8 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
             {selectedItem.image.revised_prompt && <p className="library-lightbox-revised">{selectedItem.image.revised_prompt}</p>}
             <div className="library-lightbox-actions">
               <button className="button button-primary" onClick={() => navigate(`/images?edit=${selectedItem.image.id}`)}><Pencil size={15}/> Edit in studio</button>
+              <button className="button button-secondary" onClick={() => void copyAction(`lightbox-prompt-${selectedItem.image.id}`, selectedItem.message.prompt)}>{copiedAction === `lightbox-prompt-${selectedItem.image.id}` ? <Check size={15}/> : <Copy size={15}/>} {copiedAction === `lightbox-prompt-${selectedItem.image.id}` ? 'Copied' : 'Copy prompt'}</button>
+              {selectedItem.image.url && /^https?:\/\//i.test(selectedItem.image.url) && <button className="button button-secondary" onClick={() => void copyAction(`lightbox-url-${selectedItem.image.id}`, selectedItem.image.url!)}>{copiedAction === `lightbox-url-${selectedItem.image.id}` ? <Check size={15}/> : <Link2 size={15}/>} {copiedAction === `lightbox-url-${selectedItem.image.id}` ? 'Copied' : 'Copy link'}</button>}
               <a className="button button-secondary" href={imageUrlOf(selectedItem.image)} download={`multi-router-image.png`} target="_blank" rel="noreferrer"><ImageIcon size={15}/> Open / download</a>
               <button className="button button-quiet" onClick={() => void deleteImage(selectedItem.image.id)}><Trash2 size={15}/> Delete</button>
             </div>
