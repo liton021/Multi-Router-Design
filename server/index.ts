@@ -2,7 +2,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { Agent, setGlobalDispatcher } from 'undici';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { appendFile, chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1135,6 +1135,196 @@ app.post('/v1/images/edits', asyncRoute(async (req: Request, res: Response) => {
   finalMessage = `No API key returned a successful response after ${reportAttempts.length} upstream attempts. Last failure: ${finalMessage}`;
   await persistOutcome('failed', 502, finalProvider, finalMessage);
   return res.status(502).json({ error: { message: finalMessage, type: 'upstream_error', code: 'all_upstreams_failed' } });
+}));
+
+// ---------- Image studio history (persisted locally, hidden from other places) ----------
+// Images are NOT written as files on disk — the device file viewer/Explorer can never
+// render them. Everything lives in this append-only log; only the Library endpoints expose it.
+type StudioImageRecord = { id: string; mime: string; b64_json?: string; url?: string; revised_prompt?: string; createdAt: string };
+type StudioMessageRecord = {
+  id: string; threadId: string; role: 'user' | 'assistant'; kind: 'generate' | 'edit'; prompt: string;
+  source?: string; sourceName?: string; status?: 'pending' | 'done' | 'error';
+  images?: StudioImageRecord[]; error?: string; createdAt: string;
+};
+type StudioThreadRecord = { id: string; createdAt: string; messages: StudioMessageRecord[] };
+type StudioOp =
+  | { op: 'create-thread'; threadId: string; createdAt: string }
+  | { op: 'append-message'; threadId: string; message: StudioMessageRecord }
+  | { op: 'resolve-message'; messageId: string; status: 'done' | 'error'; images?: StudioImageRecord[]; error?: string }
+  | { op: 'delete-image'; imageId: string }
+  | { op: 'delete-thread'; threadId: string };
+
+const studioPath = path.join(dataDir, 'studio.jsonl');
+const MAX_STUDIO_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_STUDIO_SOURCE_BYTES = 12 * 1024 * 1024;
+let studioWriteQueue = Promise.resolve();
+
+function isValidStudioImageUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  return /^https?:\/\//i.test(value.trim()) || /^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+$/.test(value.trim());
+}
+
+async function loadStudio(): Promise<StudioThreadRecord[]> {
+  const threads = new Map<string, StudioThreadRecord>();
+  try {
+    const raw = await readFile(studioPath, 'utf8');
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const op = JSON.parse(trimmed) as StudioOp;
+        if (!op || typeof op !== 'object') continue;
+        if (op.op === 'create-thread') {
+          if (typeof op.threadId === 'string' && typeof op.createdAt === 'string') threads.set(op.threadId, { id: op.threadId, createdAt: op.createdAt, messages: [] });
+        } else if (op.op === 'append-message') {
+          if (typeof op.threadId !== 'string' || !op.message || typeof op.message !== 'object') continue;
+          const thread = threads.get(op.threadId) ?? { id: op.threadId, createdAt: op.message.createdAt ?? new Date().toISOString(), messages: [] };
+          if (!thread.messages.some((item) => item.id === op.message.id)) thread.messages.push(op.message);
+          threads.set(op.threadId, thread);
+        } else if (op.op === 'resolve-message') {
+          for (const thread of threads.values()) {
+            thread.messages = thread.messages.map((item) => {
+              if (item.id !== op.messageId) return item;
+              return { ...item, status: op.status, ...(op.images ? { images: op.images } : {}), ...(op.error ? { error: op.error } : {}) };
+            });
+          }
+        } else if (op.op === 'delete-image') {
+          for (const thread of threads.values()) {
+            thread.messages = thread.messages.map((item) => item.images ? { ...item, images: item.images.filter((image) => image.id !== op.imageId) } : item);
+          }
+        } else if (op.op === 'delete-thread') {
+          threads.delete(op.threadId);
+        }
+      } catch { /* ignore a corrupt line and move on */ }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.error('Could not read studio history:', error);
+  }
+  return [...threads.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
+async function appendStudioOp(op: StudioOp) {
+  const write = studioWriteQueue.then(async () => {
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await appendFile(studioPath, `${JSON.stringify(op)}\n`, { encoding: 'utf8', mode: 0o600 });
+    await chmod(studioPath, 0o600).catch(() => undefined);
+  });
+  studioWriteQueue = write.catch(() => undefined);
+  return write;
+}
+
+async function normalizeStudioImage(img: unknown): Promise<StudioImageRecord | null> {
+  if (!img || typeof img !== 'object') return null;
+  const source = img as Record<string, unknown>;
+  const id = randomUUID();
+  const revised_prompt = typeof source.revised_prompt === 'string' ? source.revised_prompt.slice(0, 1000) : undefined;
+  const createdAt = new Date().toISOString();
+  const mimeCandidate = typeof source.mime === 'string' ? source.mime : '';
+  const mime = /^image\/[\w.+-]+$/.test(mimeCandidate) ? mimeCandidate : 'image/png';
+  if (typeof source.b64_json === 'string' && source.b64_json.trim()) {
+    const raw = Buffer.from(source.b64_json.trim(), 'base64');
+    if (!raw.length) return null;
+    if (raw.length > MAX_STUDIO_IMAGE_BYTES) throw new Error('An image in this response is too large (32 MB limit).');
+    return { id, mime, b64_json: source.b64_json.trim(), revised_prompt, createdAt };
+  }
+  if (typeof source.url === 'string' && source.url.trim()) {
+    const url = source.url.trim();
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('unsupported protocol');
+      const upstream = await fetch(parsed, { signal: AbortSignal.timeout(30_000) });
+      if (!upstream.ok) throw new Error(`HTTP ${upstream.status}`);
+      const contentLength = Number(upstream.headers.get('content-length')) || 0;
+      if (contentLength > MAX_STUDIO_IMAGE_BYTES) throw new Error('Image is too large.');
+      const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim();
+      const storedMime = /^image\/[\w.+-]+$/.test(contentType ?? '') ? contentType! : 'image/png';
+      const buffer = Buffer.from(await upstream.arrayBuffer());
+      if (!buffer.length) return null;
+      if (buffer.length > MAX_STUDIO_IMAGE_BYTES) throw new Error('An image in this response is too large (32 MB limit).');
+      return { id, mime: storedMime, b64_json: buffer.toString('base64'), revised_prompt, createdAt };
+    } catch {
+      return { id, mime, url, revised_prompt, createdAt };
+    }
+  }
+  return null;
+}
+
+app.get('/api/studio', asyncRoute(async (_req, res) => {
+  res.json({ threads: await loadStudio() });
+}));
+
+app.post('/api/studio/messages', asyncRoute(async (req, res) => {
+  const body = req.body ?? {};
+  const role = body.role;
+  const kind = body.kind;
+  if (role !== 'user' && role !== 'assistant') return res.status(400).json({ error: 'role must be user or assistant.' });
+  if (kind !== 'generate' && kind !== 'edit') return res.status(400).json({ error: 'kind must be generate or edit.' });
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!prompt) return res.status(400).json({ error: 'A prompt is required.' });
+  if (prompt.length > 16000) return res.status(400).json({ error: 'Prompt is too long (16000 characters max).' });
+  const source = typeof body.source === 'string' ? body.source.trim() : undefined;
+  if (source && !isValidStudioImageUrl(source)) return res.status(400).json({ error: 'Source image is not a valid image URL or data URL.' });
+  if (source) {
+    const rawBytes = Math.round((source.length - 20) * 0.75); // rough base64 overhead check
+    if (rawBytes > MAX_STUDIO_SOURCE_BYTES) return res.status(400).json({ error: 'Source image is too large (12 MB max).' });
+  }
+  const sourceName = typeof body.sourceName === 'string' ? body.sourceName.trim().slice(0, 200) : undefined;
+  const status = role === 'assistant' ? (['pending', 'done', 'error'].includes(body.status) ? body.status : 'pending') : undefined;
+  const threads = await loadStudio();
+  let threadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : null;
+  if (!threadId || !threads.some((thread) => thread.id === threadId)) {
+    threadId = randomUUID();
+    await appendStudioOp({ op: 'create-thread', threadId, createdAt: new Date().toISOString() });
+  }
+  const message: StudioMessageRecord = {
+    id: randomUUID(), threadId, role, kind, prompt,
+    ...(source ? { source } : {}), ...(sourceName ? { sourceName } : {}),
+    ...(status ? { status } : {}), createdAt: new Date().toISOString(),
+  };
+  await appendStudioOp({ op: 'append-message', threadId, message });
+  res.status(201).json({ threadId, message });
+}));
+
+app.post('/api/studio/messages/:id/resolve', asyncRoute(async (req, res) => {
+  const { status, images, error } = req.body ?? {};
+  const id = String(req.params.id);
+  if (status !== 'done' && status !== 'error') return res.status(400).json({ error: 'status must be done or error.' });
+  const threads = await loadStudio();
+  const thread = threads.find((item) => item.messages.some((message) => message.id === id));
+  if (!thread) return res.status(404).json({ error: 'Message not found.' });
+  let normalizedImages: StudioImageRecord[] = [];
+  if (status === 'done') {
+    const raw = Array.isArray(images) ? images.slice(0, 10) : [];
+    try {
+      for (const rawImage of raw) {
+        const normalized = await normalizeStudioImage(rawImage);
+        if (normalized) normalizedImages.push(normalized);
+      }
+    } catch (cause) {
+      return res.status(400).json({ error: cause instanceof Error ? cause.message : 'Could not store the image.' });
+    }
+    if (!normalizedImages.length) return res.status(400).json({ error: 'No usable image data in this response.' });
+  }
+  const errorText = typeof error === 'string' && error.trim() ? error.trim().slice(0, 500) : undefined;
+  await appendStudioOp({ op: 'resolve-message', messageId: id, status, ...(status === 'done' ? { images: normalizedImages } : {}), ...(errorText ? { error: errorText } : {}) });
+  const updated = (await loadStudio()).flatMap((item) => item.messages).find((message) => message.id === id);
+  if (!updated) return res.status(404).json({ error: 'Message not found.' });
+  res.json({ threadId: updated.threadId, message: updated });
+}));
+
+app.delete('/api/studio/images/:id', asyncRoute(async (req, res) => {
+  await appendStudioOp({ op: 'delete-image', imageId: String(req.params.id) });
+  res.json({ ok: true });
+}));
+
+app.delete('/api/studio/threads/:id', asyncRoute(async (req, res) => {
+  await appendStudioOp({ op: 'delete-thread', threadId: String(req.params.id) });
+  res.json({ ok: true });
+}));
+
+app.delete('/api/studio', asyncRoute(async (_req, res) => {
+  await rm(studioPath, { force: true }).catch(() => undefined);
+  res.json({ ok: true });
 }));
 
 const webRoot = path.join(projectRoot, 'dist');

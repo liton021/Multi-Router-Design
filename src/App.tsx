@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BarChart3, Boxes, Check, CheckCircle2,
   ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
-  Gauge, Image as ImageIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
+  Gauge, Image as ImageIcon, Images as ImagesIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal,
   Pencil, Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
@@ -27,16 +27,16 @@ type ReportData = {
   models: Array<{ model: string; requests: number; successes: number; failures: number; inputTokens: number; outputTokens: number }>;
   records: RequestReport[]; offset: number; limit: number; hasMore: boolean; total: number;
 };
-type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Reports' | 'Chat' | 'Images' | 'Activity';
+type Page = 'Overview' | 'Providers' | 'API keys' | 'API key detail' | 'Models' | 'Model detail' | 'API access' | 'Reports' | 'Chat' | 'Images' | 'Library' | 'Activity';
 type Draft = { id?: string; name: string; baseUrl: string };
 
 const pagePaths: Record<Exclude<Page, 'API key detail' | 'Model detail'>, string> = {
-  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Images: '/images', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
+  Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Images: '/images', Library: '/library', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
 };
 const navItems: { label: Exclude<Page, 'API key detail' | 'Model detail'>; icon: typeof LayoutDashboard }[] = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Providers', icon: Route },
   { label: 'API keys', icon: KeyRound }, { label: 'Models', icon: Boxes },
-  { label: 'Chat', icon: MessageSquareText }, { label: 'Images', icon: ImageIcon }, { label: 'Reports', icon: BarChart3 },
+  { label: 'Chat', icon: MessageSquareText }, { label: 'Images', icon: ImageIcon }, { label: 'Library', icon: ImagesIcon }, { label: 'Reports', icon: BarChart3 },
   { label: 'API access', icon: Code2 }, { label: 'Activity', icon: ActivityIcon },
 ];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
@@ -137,17 +137,19 @@ export default function App() {
   const keysMatch = pathname.match(/^\/api-keys\/([^/]+)\/?$/);
   const detailId = modelMatch?.[1] ?? keysMatch?.[1];
   const detailProvider = detailId ? providers.find((provider) => provider.id === decodeURIComponent(detailId)) : undefined;
+  const currentPath = pathname.split('?')[0];
   const page: Page = modelMatch ? 'Model detail'
     : keysMatch ? 'API key detail'
-    : pathname === '/provider' ? 'Providers'
-    : pathname === '/api-keys' ? 'API keys'
-    : pathname === '/models' ? 'Models'
-    : pathname === '/api-access' ? 'API access'
-    : pathname === '/reports' ? 'Reports'
-    : pathname === '/chat' ? 'Chat'
-    : pathname === '/images' ? 'Images'
-    : pathname === '/activity' ? 'Activity'
-    : pathname === '/' ? 'Overview' : 'Overview';
+    : currentPath === '/provider' ? 'Providers'
+    : currentPath === '/api-keys' ? 'API keys'
+    : currentPath === '/models' ? 'Models'
+    : currentPath === '/api-access' ? 'API access'
+    : currentPath === '/reports' ? 'Reports'
+    : currentPath === '/chat' ? 'Chat'
+    : currentPath === '/images' ? 'Images'
+    : currentPath === '/library' ? 'Library'
+    : currentPath === '/activity' ? 'Activity'
+    : currentPath === '/' ? 'Overview' : 'Overview';
   const filteredProviders = useMemo(() => providers.filter((provider) => `${provider.name} ${provider.baseUrl} ${provider.selectedModels.join(' ')}`.toLowerCase().includes(search.toLowerCase())), [providers, search]);
 
   function updateProviderState(updated: Provider) {
@@ -244,6 +246,7 @@ export default function App() {
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
         {page === 'Chat' && <ChatPage />}
+        {page === 'Library' && <LibraryPage navigate={navigate} />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
     </main>
@@ -690,21 +693,17 @@ function ChatPage() {
   </>;
 }
 
-type GeneratedImage = { url?: string; b64_json?: string; revised_prompt?: string };
-type StudioMessage = {
-  id: string;
-  role: 'user' | 'assistant';
-  kind: 'generate' | 'edit';
-  prompt: string;
-  source?: string;
-  sourceName?: string;
-  status?: 'pending' | 'done' | 'error';
-  images?: GeneratedImage[];
-  error?: string;
+type StudioImageRecord = { id: string; mime: string; b64_json?: string; url?: string; revised_prompt?: string; createdAt: string };
+type StudioMessageRecord = {
+  id: string; threadId: string; role: 'user' | 'assistant'; kind: 'generate' | 'edit'; prompt: string;
+  source?: string; sourceName?: string; status?: 'pending' | 'done' | 'error'; images?: StudioImageRecord[]; error?: string; createdAt: string;
 };
+type StudioThreadRecord = { id: string; createdAt: string; messages: StudioMessageRecord[] };
 
-function toImageUrl(image: GeneratedImage) {
-  return image.url ?? (image.b64_json ? `data:image/png;base64,${image.b64_json}` : '');
+function imageUrlOf(image: StudioImageRecord): string {
+  if (image.url) return image.url;
+  if (image.b64_json) return `data:${image.mime || 'image/png'};base64,${image.b64_json}`;
+  return '';
 }
 
 const SAMPLE_PROMPTS = [
@@ -722,10 +721,24 @@ function readImageFile(file: File): Promise<string> {
   });
 }
 
+function appendMessages(threads: StudioThreadRecord[], threadId: string, messages: StudioMessageRecord[]) {
+  const index = threads.findIndex((thread) => thread.id === threadId);
+  if (index === -1) return [...threads, { id: threadId, createdAt: messages[0]?.createdAt ?? new Date().toISOString(), messages }];
+  const next = [...threads];
+  const thread = next[index];
+  next[index] = { ...thread, messages: [...thread.messages, ...messages.filter((message) => !thread.messages.some((existing) => existing.id === message.id))] };
+  return next;
+}
+
+function updateMessage(threads: StudioThreadRecord[], messageId: string, updater: (message: StudioMessageRecord) => StudioMessageRecord) {
+  return threads.map((thread) => ({ ...thread, messages: thread.messages.map((message) => message.id === messageId ? updater(message) : message) }));
+}
+
 function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [models, setModels] = useState<ChatModel[]>([]);
   const [model, setModel] = useState('');
-  const [messages, setMessages] = useState<StudioMessage[]>([]);
+  const [threads, setThreads] = useState<StudioThreadRecord[] | null>(null);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [loadingModels, setLoadingModels] = useState(true);
   const [sending, setSending] = useState(false);
@@ -734,10 +747,12 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [sourceImage, setSourceImage] = useState<{ name: string; url: string } | null>(null);
   const [drawerPrompt, setDrawerPrompt] = useState('');
   const [dropActive, setDropActive] = useState(false);
+  const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const requestController = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
+  const editTargetHandled = useRef(false);
 
   const loadModels = useCallback(async () => {
     setLoadingModels(true); setModelError('');
@@ -749,17 +764,45 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load image models.'); }
     finally { setLoadingModels(false); }
   }, []);
-  useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
+  useEffect(() => { void loadModels(); }, [loadModels]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api<{ threads: StudioThreadRecord[] }>('/api/studio').then(({ threads: stored }) => {
+      if (cancelled) return;
+      const sorted = [...(stored ?? [])].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+      setThreads(sorted);
+      setActiveThreadId((current) => current ?? sorted[sorted.length - 1]?.id ?? null);
+    }).catch(() => { if (!cancelled) setThreads([]); });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [threads, sending, activeAssistantId]);
+
+  // Editing an image from the Library: deep-link ?edit=<imageId>
+  useEffect(() => {
+    if (editTargetHandled.current || !threads) return;
+    const params = new URLSearchParams(window.location.search);
+    const imageId = params.get('edit');
+    if (!imageId) return;
+    editTargetHandled.current = true;
+    window.history.replaceState({}, '', '/images');
+    const found = threads.flatMap((thread) => thread.messages.flatMap((message) => (message.images ?? []).map((image) => ({ image, thread })))).find((item) => item.image.id === imageId);
+    if (!found) return;
+    setActiveThreadId(found.thread.id);
+    setSourceImage({ name: 'Generated image', url: imageUrlOf(found.image) });
+    setDrawerPrompt('');
+    setDrawerOpen(true);
+  }, [threads]);
+
+  const messages: StudioMessageRecord[] = (threads?.find((thread) => thread.id === activeThreadId)?.messages) ?? [];
 
   const attachFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setModelError('Only image files can be attached.');
-      return;
-    }
+    if (!file.type.startsWith('image/')) { setModelError('Only image files can be attached.'); return; }
     try {
       const url = await readImageFile(file);
+      if (url.length > 16 * 1024 * 1024) { setModelError('This image is too large (12 MB max).'); return; }
       setSourceImage({ name: file.name, url });
       setModelError('');
       setDrawerOpen(true);
@@ -776,91 +819,142 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     void attachFile(event.dataTransfer.files?.[0]);
   }
 
-  async function runImageRequest(opts: { kind: 'generate' | 'edit'; prompt: string; messageId: string; source?: string; controller: AbortController }) {
-    const { kind, prompt, messageId, source, controller } = opts;
+  async function persistAssistant(kind: 'generate' | 'edit', prompt: string, source: string | undefined, sourceName: string | undefined) {
+    const userResp = await api<{ threadId: string; message: StudioMessageRecord }>('/api/studio/messages', { method: 'POST', body: JSON.stringify({ threadId: activeThreadId, role: 'user', kind, prompt, ...(source ? { source } : {}), ...(sourceName ? { sourceName } : {}) }) });
+    const assistantResp = await api<{ threadId: string; message: StudioMessageRecord }>('/api/studio/messages', { method: 'POST', body: JSON.stringify({ threadId: userResp.threadId, role: 'assistant', kind, prompt }) });
+    setThreads((current) => appendMessages(current ?? [], assistantResp.threadId, [userResp.message, assistantResp.message]));
+    setActiveThreadId(assistantResp.threadId);
+    return assistantResp.message;
+  }
+
+  function runRequest(controller: AbortController, assistantMessage: StudioMessageRecord, source: string | undefined, kind: 'generate' | 'edit', prompt: string) {
     const endpoint = kind === 'edit' ? '/v1/images/edits' : '/v1/images/generations';
     const body: Record<string, unknown> = { model, prompt };
     if (kind === 'edit') body.image = source;
-    try {
-      const response = await gatewayFetch(endpoint, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify(body),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error?.message || payload.error || `Image request failed (${response.status})`);
-      if (!Array.isArray(payload.data) || !payload.data.length) throw new Error('The provider returned no image data.');
-      setMessages((current) => current.map((item) => item.id === messageId ? { ...item, status: 'done', images: payload.data } : item));
-    } catch (cause) {
-      const message = controller.signal.aborted
-        ? 'Request cancelled.'
-        : cause instanceof Error ? cause.message : 'Image request failed. Check the provider and retry.';
-      setMessages((current) => current.map((item) => item.id === messageId ? { ...item, status: 'error', error: message } : item));
-    } finally {
-      if (requestController.current === controller) requestController.current = null;
-      setSending(false);
-    }
+    setActiveAssistantId(assistantMessage.id);
+    void (async () => {
+      try {
+        const response = await gatewayFetch(endpoint, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+          body: JSON.stringify(body),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error?.message || payload.error || `Image request failed (${response.status})`);
+        if (!Array.isArray(payload.data) || !payload.data.length) throw new Error('The provider returned no image data.');
+        try {
+          const resolved = await api<{ threadId: string; message: StudioMessageRecord }>(`/api/studio/messages/${assistantMessage.id}/resolve`, { method: 'POST', body: JSON.stringify({ status: 'done', images: payload.data }) });
+          setThreads((current) => updateMessage(current ?? [], assistantMessage.id, () => resolved.message));
+        } catch (saveError) {
+          // The image was generated but could not be archived (e.g. too large). Show it locally without claiming it is stored.
+          setModelError(`The image was generated but could not be saved locally: ${saveError instanceof Error ? saveError.message : 'unknown error'}`);
+          setThreads((current) => updateMessage(current ?? [], assistantMessage.id, (message) => ({
+            ...message, status: 'done',
+            images: (payload.data as Array<{ url?: string; b64_json?: string; revised_prompt?: string }>).map((img, i) => ({
+              id: `local-${assistantMessage.id}-${i}`, mime: 'image/png', b64_json: img.b64_json, url: img.url, revised_prompt: img.revised_prompt, createdAt: new Date().toISOString(),
+            })),
+          })));
+        }
+      } catch (cause) {
+        const message = controller.signal.aborted ? 'Request cancelled.' : cause instanceof Error ? cause.message : 'Image request failed. Check the provider and retry.';
+        try {
+          const resolved = await api<{ threadId: string; message: StudioMessageRecord }>(`/api/studio/messages/${assistantMessage.id}/resolve`, { method: 'POST', body: JSON.stringify({ status: 'error', error: message }) });
+          setThreads((current) => updateMessage(current ?? [], assistantMessage.id, () => resolved.message));
+        } catch { setThreads((current) => updateMessage(current ?? [], assistantMessage.id, (msg) => ({ ...msg, status: 'error', error: message }))); }
+        if (controller.signal.aborted) setModelError('Request cancelled.');
+      } finally {
+        if (requestController.current === controller) requestController.current = null;
+        setSending(false);
+        setActiveAssistantId(null);
+      }
+    })();
   }
 
-  function launchRun(kind: 'generate' | 'edit', prompt: string, source?: string, sourceName?: string) {
-    const userId = crypto.randomUUID();
-    const assistantId = crypto.randomUUID();
-    const userLine: StudioMessage = { id: userId, role: 'user', kind, prompt, source, sourceName };
-    const assistantLine: StudioMessage = { id: assistantId, role: 'assistant', kind, prompt, source, status: 'pending' };
-    setMessages((current) => [...current, userLine, assistantLine]);
+  async function launchRun(kind: 'generate' | 'edit', prompt: string, source?: string, sourceName?: string) {
+    if (!model || sending) return;
     setSending(true);
     const controller = new AbortController();
     requestController.current = controller;
-    void runImageRequest({ kind, prompt, messageId: assistantId, source, controller });
-  }
-
-  function editImageFromDrawer(event?: React.FormEvent) {
-    event?.preventDefault();
-    const prompt = drawerPrompt.trim();
-    if (!sourceImage || !prompt || !model || sending) return;
-    launchRun('edit', prompt, sourceImage.url, sourceImage.name);
-    setDrawerOpen(false);
-    setDrawerPrompt('');
-    setSourceImage(null);
-  }
-
-  function editImageFromThread(image: GeneratedImage) {
-    const source = toImageUrl(image);
-    if (!source || sending) return;
-    setSourceImage({ name: 'Generated image', url: source });
-    setDrawerPrompt('');
-    setDrawerOpen(true);
+    try {
+      const assistantMessage = await persistAssistant(kind, prompt, source, sourceName);
+      if (controller.signal.aborted) {
+        if (requestController.current === controller) requestController.current = null;
+        setSending(false);
+        return;
+      }
+      runRequest(controller, assistantMessage, source, kind, prompt);
+    } catch (cause) {
+      setModelError(cause instanceof Error ? cause.message : 'Could not save the conversation locally.');
+      if (requestController.current === controller) requestController.current = null;
+      setSending(false);
+    }
   }
 
   function sendMessage(event?: React.FormEvent) {
     event?.preventDefault();
     const prompt = input.trim();
     if (!model || sending || !prompt) return;
-    launchRun('generate', prompt);
     setInput('');
+    void launchRun('generate', prompt);
   }
 
-  function rerunMessage(message: StudioMessage) {
+  function editImageFromDrawer(event?: React.FormEvent) {
+    event?.preventDefault();
+    const prompt = drawerPrompt.trim();
+    if (!sourceImage || !prompt || !model || sending) return;
+    const source = sourceImage.url;
+    const sourceName = sourceImage.name;
+    setDrawerOpen(false);
+    setDrawerPrompt('');
+    setSourceImage(null);
+    void launchRun('edit', prompt, source, sourceName);
+  }
+
+  function editImageFromThread(image: StudioImageRecord) {
+    const source = imageUrlOf(image);
+    if (!source || sending) return;
+    setSourceImage({ name: 'Generated image', url: source });
+    setDrawerPrompt('');
+    setDrawerOpen(true);
+  }
+
+  function rerunMessage(message: StudioMessageRecord) {
     if (sending) return;
-    launchRun(message.kind, message.prompt, message.source, message.sourceName);
+    void launchRun(message.kind, message.prompt, message.source, message.sourceName);
+  }
+
+  async function clearConversation() {
+    if (sending) return;
+    if (!activeThreadId) { setThreads([]); return; }
+    if (!window.confirm('Delete this conversation? Its images will disappear from the library too.')) return;
+    try {
+      await api(`/api/studio/threads/${activeThreadId}`, { method: 'DELETE' });
+      setThreads((current) => (current ?? []).filter((thread) => thread.id !== activeThreadId));
+      setActiveThreadId(null);
+      setSourceImage(null);
+      setDrawerPrompt('');
+      setInput('');
+    } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not delete the conversation.'); }
   }
 
   function stopRequest() { requestController.current?.abort(); }
-  function clearConversation() { if (sending) return; setMessages([]); setSourceImage(null); setDrawerPrompt(''); setInput(''); }
 
   const selected = models.find((item) => item.id === model);
+  const studioLoading = threads === null;
   return <section className="image-screen">
     <header className="image-screen-topbar">
       <button className="button button-secondary image-back" onClick={() => navigate('/')}><ArrowLeft size={16}/> Dashboard</button>
       <div className="image-title"><span>Image Studio</span>{selected && <small>{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</small>}</div>
       <div className="image-top-actions">
+        <button className="button button-quiet image-library-btn" onClick={() => navigate('/library')}><ImagesIcon size={15}/> Library</button>
         <label className="image-model-select"><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
         <button className="image-attach-btn" aria-label="Attach a personal image" title="Attach a personal image" onClick={() => fileInputRef.current?.click()} disabled={sending}><Plus size={22}/></button>
         <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={(event) => { void attachFile(event.target.files?.[0]); event.target.value = ''; }}/>
       </div>
     </header>
     {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
-    {!loadingModels && !models.length && !modelError && <div className="chat-empty image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
-    {!(!loadingModels && !models.length && !modelError) &&
+    {studioLoading && <div className="image-screen-loading"><LoaderCircle size={20} className="spin"/> Loading your studio…</div>}
+    {!studioLoading && !loadingModels && !models.length && !modelError && <div className="chat-empty image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>}
+    {!studioLoading && !(!loadingModels && !models.length && !modelError) &&
       <div
         className={`image-thread ${dropActive ? 'drop-active' : ''}`}
         onDragEnter={() => { if (!sending) { dragDepth.current += 1; setDropActive(true); } }}
@@ -887,10 +981,11 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
           : (
             <article key={message.id} className="chat-message assistant">
               <span className="chat-message-role">Assistant{message.kind === 'edit' ? ' · edit' : ' · generate'}</span>
-              {message.status === 'pending' && <div className="chat-typing"><i/><i/><i/> {message.kind === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
+              {message.status === 'pending' && message.id === activeAssistantId && <div className="chat-typing"><i/><i/><i/> {message.kind === 'edit' ? 'Editing your image' : 'Generating your image'} — stop any time…</div>}
+              {message.status === 'pending' && message.id !== activeAssistantId && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>Generation was interrupted — the page was reloaded before it finished.</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
               {message.status === 'error' && <div className="chat-error image-thread-error"><TriangleAlert size={15}/><span>{message.error}</span><button onClick={() => rerunMessage(message)}><RefreshCw size={12}/> Re-run</button></div>}
               {message.status === 'done' && message.images?.map((image, index) => {
-                const src = toImageUrl(image);
+                const src = imageUrlOf(image);
                 return (
                   <div className="studio-image-frame" key={`${message.id}-${index}`}>
                     {src ? <img src={src} alt={image.revised_prompt || `Generated image ${index + 1}`}/> : <div className="studio-image-fallback">No preview available for this response.</div>}
@@ -910,13 +1005,13 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     {dropActive && <div className="image-drop-overlay"><ImageIcon size={24}/><span>Drop to attach and edit this image</span></div>}
     <form className="image-composer" onSubmit={(event) => void sendMessage(event)}>
       <div className="image-composer-row">
-        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels} rows={1}/>
+        <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels || studioLoading} rows={1}/>
         {sending
           ? <button type="button" className="button button-secondary" onClick={stopRequest}><X size={15}/> Stop</button>
-          : <button type="submit" className="button button-primary" disabled={!input.trim() || !model || !models.length || loadingModels}><ImageIcon size={16}/> Generate</button>}
+          : <button type="submit" className="button button-primary" disabled={!input.trim() || !model || !models.length || loadingModels || studioLoading}><ImageIcon size={16}/> Generate</button>}
       </div>
-      <p className="image-composer-hint">Enter to send · Shift+Enter for a new line</p>
-      <div className="image-privacy"><LockKeyhole size={13}/><span>Prompts and attached images go to the chosen provider, but are not stored in local reports or activity logs.</span></div>
+      <p className="image-composer-hint">Enter to send · Shift+Enter for a new line · Sizes go in the prompt</p>
+      <div className="image-privacy"><LockKeyhole size={13}/><span>Prompts and attached images go to the chosen provider. History is stored locally and shown only in this app.</span></div>
       {messages.length > 0 && (
         <button type="button" className="image-clear" onClick={clearConversation} disabled={sending}><Trash2 size={13}/> Clear conversation</button>
       )}
@@ -953,6 +1048,95 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
       </>
     )}
   </section>;
+}
+
+function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
+  const [threads, setThreads] = useState<StudioThreadRecord[] | null>(null);
+  const [error, setError] = useState('');
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try {
+      const result = await api<{ threads: StudioThreadRecord[] }>('/api/studio');
+      setThreads(result.threads);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load the library.'); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const items = useMemo(() => {
+    return (threads ?? [])
+      .flatMap((thread) => thread.messages.flatMap((message) => (message.images ?? []).map((image) => ({ image, thread, message }))))
+      .sort((a, b) => Date.parse(b.image.createdAt) - Date.parse(a.image.createdAt));
+  }, [threads]);
+
+  const selectedItem = items.find((item) => item.image.id === selectedImageId) ?? null;
+
+  async function deleteImage(imageId: string) {
+    if (!window.confirm('Delete this image? It will disappear from this library and any conversation it came from.')) return;
+    try {
+      await api(`/api/studio/images/${imageId}`, { method: 'DELETE' });
+      setSelectedImageId(null);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not delete the image.'); }
+  }
+
+  async function clearLibrary() {
+    if (!window.confirm('Erase the entire image library? Every stored image will be removed.')) return;
+    try {
+      await api('/api/studio', { method: 'DELETE' });
+      setSelectedImageId(null);
+      await load();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not clear the library.'); }
+  }
+
+  return <><PageHeading eyebrow="LOCAL MEDIA" title="Library" subtitle="Every image generated or edited through this gateway. Stored locally on this device — viewable only in this app." action={<div className="library-header-actions"><button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''}/> Refresh</button>{items.length > 0 && <button className="button button-secondary library-clear" onClick={() => void clearLibrary()}><Trash2 size={15}/> Clear all</button>}</div>} />
+    {error && <div className="notice notice-error"><TriangleAlert size={16}/><span>{error}</span><button onClick={() => void load()}>Retry</button></div>}
+    {loading && !threads && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Loading your library…</div>}
+    {!loading && !items.length && !error && <div className="chat-empty library-empty"><div className="chat-welcome-icon"><ImagesIcon size={22}/></div><h2>No images yet</h2><p>Images you generate or edit in the studio will appear here — and only here.</p><button onClick={() => navigate('/images')}><Pencil size={14}/> Open Image Studio</button></div>}
+    {!!items.length && <div className="library-grid">{items.map(({ image, message }) => {
+      const src = imageUrlOf(image);
+      return (
+        <article className="library-card" key={image.id}>
+          <button className="library-card-image" onClick={() => setSelectedImageId(image.id)}>
+            {src ? <img src={src} alt={image.revised_prompt || message.prompt} loading="lazy"/> : <span className="library-card-fallback">No preview</span>}
+          </button>
+          <div className="library-card-meta">
+            <span className={`library-kind ${message.kind}`}>{message.kind === 'edit' ? 'Edit' : 'Generate'}</span>
+            <span className="library-card-date">{timeAgo(image.createdAt)}</span>
+          </div>
+          <p className="library-card-prompt" title={message.prompt}>{message.prompt}</p>
+          <div className="library-card-actions">
+            <button className="text-button" onClick={() => navigate(`/images?edit=${image.id}`)}><Pencil size={13}/> Edit in studio</button>
+            <button className="text-button library-card-delete" onClick={() => void deleteImage(image.id)}><Trash2 size={13}/> Delete</button>
+          </div>
+        </article>
+      );
+    })}</div>}
+    {selectedItem && (
+      <div className="library-lightbox-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedImageId(null); }}>
+        <div className="library-lightbox" role="dialog" aria-modal="true" aria-label="Image detail">
+          <div className="library-lightbox-head">
+            <span className={`library-kind ${selectedItem.message.kind}`}>{selectedItem.message.kind === 'edit' ? 'Edit' : 'Generate'}</span>
+            <span className="library-card-date">{timeAgo(selectedItem.image.createdAt)}</span>
+            <button className="icon-button" aria-label="Close" onClick={() => setSelectedImageId(null)}><X size={18}/></button>
+          </div>
+          <div className="library-lightbox-image">{imageUrlOf(selectedItem.image) ? <img src={imageUrlOf(selectedItem.image)} alt={selectedItem.image.revised_prompt || selectedItem.message.prompt}/> : <span className="library-card-fallback">No preview</span>}</div>
+          <div className="library-lightbox-body">
+            <h3>{selectedItem.message.prompt}</h3>
+            {selectedItem.image.revised_prompt && <p className="library-lightbox-revised">{selectedItem.image.revised_prompt}</p>}
+            <div className="library-lightbox-actions">
+              <button className="button button-primary" onClick={() => navigate(`/images?edit=${selectedItem.image.id}`)}><Pencil size={15}/> Edit in studio</button>
+              <a className="button button-secondary" href={imageUrlOf(selectedItem.image)} download={`multi-router-image.png`} target="_blank" rel="noreferrer"><ImageIcon size={15}/> Open / download</a>
+              <button className="button button-quiet" onClick={() => void deleteImage(selectedItem.image.id)}><Trash2 size={15}/> Delete</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+  </>;
 }
 
 function ActivityPage({ activity }: { activity: Activity[] }) {
