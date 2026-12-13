@@ -36,8 +36,8 @@
 }
 @media(max-width:680px){.model-checkbox-row>.model-capability-toggle{width:42px;min-height:38px;padding:1px 3px;gap:2px;justify-content:center}.model-checkbox-row>.model-capability-toggle input{width:16px;height:16px}}
 @media(max-width:680px){
- .model-checkbox-row{grid-template-columns:20px minmax(0,1fr) 76px;grid-template-rows:44px 44px;height:100px;min-height:100px;flex-basis:100px}
- .model-checkbox-row>.model-copy-actions{width:76px}
+ .model-checkbox-row{grid-template-columns:20px minmax(0,1fr) 112px;grid-template-rows:44px 44px;height:100px;min-height:100px;flex-basis:100px}
+ .model-checkbox-row>.model-copy-actions{width:112px}
  .model-checkbox-row>.model-copy-actions .copy-model-button{width:36px;height:44px;min-width:36px}
  .model-checkbox-row>.model-capability-toggle{width:44px;min-height:44px;height:44px}
 }

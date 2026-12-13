@@ -4,13 +4,13 @@ import {
   ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
   Gauge, Image as ImageIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal,
-  Trash2, TriangleAlert, X, Zap,
+  Pencil, Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 
 type Provider = {
   id: string; name: string; baseUrl: string; modelAlias: string; enabled: boolean;
   health?: { state: 'unknown' | 'healthy' | 'failing'; lastAttemptAt: string | null; lastError?: string };
-  keyCount: number; keyHints: string[]; preferredKeyIndex: number | null; selectedModels: string[]; chatModels: string[]; imageModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
+  keyCount: number; keyHints: string[]; preferredKeyIndex: number | null; modelAliases: Record<string, string>; selectedModels: string[]; chatModels: string[]; imageModels: string[]; availableModelCount: number; modelsFetchedAt: string | null; createdAt: string;
 };
 type Activity = {
   id: string; requestId: string; at: string; provider: string; model: string; result: 'success' | 'failed'; detail: string; durationMs: number;
@@ -378,6 +378,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   const [selected, setSelected] = useState<string[]>(provider.selectedModels);
   const [chatModels, setChatModels] = useState<string[]>(provider.chatModels);
   const [imageModels, setImageModels] = useState<string[]>(provider.imageModels);
+  const [modelAliases, setModelAliases] = useState<Record<string, string>>(provider.modelAliases ?? {});
   const [modelSearch, setModelSearch] = useState('');
   const [modelFilter, setModelFilter] = useState<ModelFilter>('all');
   const [listScrollTop, setListScrollTop] = useState(0);
@@ -388,7 +389,10 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   const [savingModels, setSavingModels] = useState(false);
   const [modelError, setModelError] = useState('');
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
-  const dirty = selected.length !== provider.selectedModels.length || selected.some((model) => !provider.selectedModels.includes(model)) || chatModels.length !== provider.chatModels.length || chatModels.some((model) => !provider.chatModels.includes(model)) || imageModels.length !== provider.imageModels.length || imageModels.some((model) => !provider.imageModels.includes(model));
+  const savedAliases = provider.modelAliases ?? {};
+  const aliasKeys = Object.keys(modelAliases);
+  const dirtyAliases = aliasKeys.length !== Object.keys(savedAliases).length || aliasKeys.some((model) => modelAliases[model] !== savedAliases[model]);
+  const dirty = dirtyAliases || selected.length !== provider.selectedModels.length || selected.some((model) => !provider.selectedModels.includes(model)) || chatModels.length !== provider.chatModels.length || chatModels.some((model) => !provider.chatModels.includes(model)) || imageModels.length !== provider.imageModels.length || imageModels.some((model) => !provider.imageModels.includes(model));
   const matchingModels = models.filter((model) => model.toLowerCase().includes(modelSearch.toLowerCase()));
   const visibleModels = matchingModels.filter((model) => modelFilter === 'all' || (modelFilter === 'selected' ? selected.includes(model) : !selected.includes(model)));
   const selectedVisible = visibleModels.filter((model) => selected.includes(model)).length;
@@ -406,10 +410,11 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
       setSelected((current) => current.filter((model) => result.models.includes(model)));
       setChatModels((current) => current.filter((model) => result.models.includes(model)));
       setImageModels((current) => current.filter((model) => result.models.includes(model)));
+      setModelAliases((current) => Object.fromEntries(Object.entries(current).filter(([model]) => result.models.includes(model))));
     } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load models.'); }
     finally { setLoadingModels(false); }
   }, [provider.id, provider.keyCount, provider.baseUrl, provider.selectedModels]);
-  useEffect(() => { setSelected(provider.selectedModels); setChatModels(provider.chatModels); setImageModels(provider.imageModels); setModels([]); setModelError(''); setFetchedAt(null); setListScrollTop(0); }, [provider.id, provider.baseUrl]);
+  useEffect(() => { setSelected(provider.selectedModels); setChatModels(provider.chatModels); setImageModels(provider.imageModels); setModelAliases(provider.modelAliases ?? {}); setModels([]); setModelError(''); setFetchedAt(null); setListScrollTop(0); }, [provider.id, provider.baseUrl]);
   useEffect(() => { if (provider.keyCount) void loadModels(); }, [provider.id, provider.keyCount, provider.baseUrl]);
   useEffect(() => {
     const updateRowHeight = () => setModelRowHeight(window.innerWidth <= 680 ? MODEL_ROW_HEIGHT_MOBILE : MODEL_ROW_HEIGHT_DESKTOP);
@@ -432,7 +437,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
   async function saveSelection() {
     setSavingModels(true);
     try {
-      const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}`, { method: 'PUT', body: JSON.stringify({ selectedModels: selected, chatModels: chatModels.filter((model) => selected.includes(model)), imageModels: imageModels.filter((model) => selected.includes(model)) }) });
+      const result = await api<{ provider: Provider }>(`/api/providers/${provider.id}`, { method: 'PUT', body: JSON.stringify({ selectedModels: selected, chatModels: chatModels.filter((model) => selected.includes(model)), imageModels: imageModels.filter((model) => selected.includes(model)), modelAliases: Object.fromEntries(Object.entries(modelAliases).filter(([model, alias]) => selected.includes(model) && alias.trim())) }) });
       onUpdate(result.provider); onToast(`Saved ${selected.length} models · ${chatModels.filter((model) => selected.includes(model)).length} chat · ${imageModels.filter((model) => selected.includes(model)).length} image routes`);
     } catch (cause) { onToast(cause instanceof Error ? cause.message : 'Could not save model selection'); }
     finally { setSavingModels(false); }
@@ -442,6 +447,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
       setSelected((current) => current.filter((item) => item !== model));
       setChatModels((current) => current.filter((item) => item !== model));
       setImageModels((current) => current.filter((item) => item !== model));
+      setModelAliases((current) => { const next = { ...current }; delete next[model]; return next; });
     } else {
       setSelected((current) => [...current, model]);
       setChatModels((current) => [...new Set([...current, model])]);
@@ -453,11 +459,24 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
     try { await navigator.clipboard.writeText(model); onToast(`${label} copied`); }
     catch { onToast('Clipboard access is unavailable in this browser'); }
   }
+  function renameModelGatewayId(model: string) {
+    const defaultId = exposedModelId(model, provider, allProviders, selected);
+    const currentId = modelAliases[model] ?? defaultId;
+    const entered = window.prompt('Choose a gateway ID (letters, numbers, dot, underscore, colon, or hyphen; up to 128 characters). Leave blank to restore the default. The upstream model ID stays unchanged.', currentId);
+    if (entered === null) return;
+    const alias = entered.trim();
+    if (!alias || alias === defaultId) {
+      setModelAliases((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== model)));
+    } else {
+      setModelAliases((current) => Object.fromEntries([...Object.entries(current).filter(([id]) => id !== model), [model, alias]]));
+    }
+  }
   function toggleVisible() {
     if (selectedVisible === visibleModels.length) {
       setSelected((current) => current.filter((model) => !visibleModels.includes(model)));
       setChatModels((current) => current.filter((model) => !visibleModels.includes(model)));
       setImageModels((current) => current.filter((model) => !visibleModels.includes(model)));
+      setModelAliases((current) => Object.fromEntries(Object.entries(current).filter(([model]) => !visibleModels.includes(model))));
     } else {
       setSelected((current) => [...new Set([...current, ...visibleModels])]);
       setChatModels((current) => [...new Set([...current, ...visibleModels])]);
@@ -469,7 +488,7 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
     <PageHeading eyebrow="PROVIDER MODEL ACCESS" title={provider.name} subtitle={`${provider.baseUrl} · Gateway namespace ${provider.modelAlias}`} action={<button className="button button-primary" onClick={onEdit}><Settings2 size={15} /> Provider settings</button>} />
     {!provider.keyCount && <div className="notice notice-models"><KeyRound size={16} /><span>Add API keys on the separate API keys page before loading models.</span><button onClick={onManageKeys}>Manage keys</button></div>}
     <section className="panel model-manager-panel model-manager-full">
-      <div className="detail-panel-heading"><div className="panel-heading"><div><h2>Available models</h2><p>Select models for <code>/v1/models</code>, then enable Chat and/or Image capability for the matching endpoints.</p></div><button className="button button-secondary refresh-models" onClick={() => void loadModels(true)} disabled={loadingModels || !provider.keyCount}>{loadingModels ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}{loadingModels ? 'Loading…' : models.length ? 'Refresh catalog' : 'Load models'}</button></div></div>
+      <div className="detail-panel-heading"><div className="panel-heading"><div><h2>Available models</h2><p>Select models, set an optional gateway ID, then enable Chat and/or Image routes. Renaming never changes the provider’s upstream model ID.</p></div><button className="button button-secondary refresh-models" onClick={() => void loadModels(true)} disabled={loadingModels || !provider.keyCount}>{loadingModels ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}{loadingModels ? 'Loading…' : models.length ? 'Refresh catalog' : 'Load models'}</button></div></div>
       <div className="models-filter-row"><div className="search-wrap"><Search size={15} /><input aria-label="Search model IDs" placeholder="Search model IDs…" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} /></div><span className="model-selected-count"><b>{selected.length}</b> selected</span></div>
       {fetchedAt && <div className="catalog-cache-note"><CheckCircle2 size={13} /> Catalog refreshed {new Date(fetchedAt).toLocaleString()}</div>}
       {modelError && <div className="model-error"><TriangleAlert size={15} /><span>{modelError}</span></div>}
@@ -478,17 +497,17 @@ function ProviderModels({ provider, allProviders, onBack, onEdit, onUpdate, onTo
         <div className="model-list-top"><label className="select-all"><input type="checkbox" checked={visibleModels.length > 0 && selectedVisible === visibleModels.length} onChange={toggleVisible} />Select all {visibleModels.length} filtered</label><span>{models.length} available</span></div>
         <div className="model-checkbox-list" ref={modelListRef} onScroll={(event) => setListScrollTop(event.currentTarget.scrollTop)}>
           <div className="virtual-spacer" style={{ height: startIndex * modelRowHeight }} />
-          {renderedModels.map((model, index) => { const modelIndex = startIndex + index; const modelInputId = `model-${provider.id}-${modelIndex}`; const gatewayId = exposedModelId(model, provider, allProviders, selected); return <div className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}>
+          {renderedModels.map((model, index) => { const modelIndex = startIndex + index; const modelInputId = `model-${provider.id}-${modelIndex}`; const gatewayId = modelAliases[model] || exposedModelId(model, provider, allProviders, selected); return <div className={`model-checkbox-row ${selected.includes(model) ? 'model-checked' : ''}`} key={model}>
             <input id={modelInputId} type="checkbox" checked={selected.includes(model)} onChange={() => toggleModel(model)} />
             <label htmlFor={modelInputId} className="model-checkbox-select"><span className="model-checkbox-icon"><Boxes size={15} /></span><span className="model-checkbox-copy"><strong title={model}>{modelLeaf(model)}</strong><small title={`Gateway ID: ${gatewayId} · Upstream ID: ${model}`}>{selected.includes(model) ? `Gateway ID: ${gatewayId} · Upstream: ${model}` : 'Hidden from unified API'}</small></span></label>
-            <div className="model-copy-actions"><button className="copy-model-button" title={`Copy gateway model ID ${gatewayId}`} aria-label={`Copy gateway model ID ${gatewayId}`} onClick={() => void copyModelId(gatewayId, 'Gateway model ID')}><Copy size={15} /></button>{gatewayId !== model && <button className="copy-model-button copy-upstream-button" title={`Copy upstream model ID ${model}`} aria-label={`Copy upstream model ID ${model}`} onClick={() => void copyModelId(model, 'Upstream model ID')}><Code2 size={15} /></button>}</div>
+            <div className="model-copy-actions"><button className="copy-model-button" title={`Copy gateway model ID ${gatewayId}`} aria-label={`Copy gateway model ID ${gatewayId}`} onClick={() => void copyModelId(gatewayId, 'Gateway model ID')}><Copy size={15} /></button><button className="copy-model-button rename-model-button" title={selected.includes(model) ? 'Rename gateway model ID' : 'Select this model before renaming its gateway ID'} aria-label={`Rename gateway model ID for ${model}`} disabled={!selected.includes(model)} onClick={() => renameModelGatewayId(model)}><Pencil size={14} /></button>{gatewayId !== model && <button className="copy-model-button copy-upstream-button" title={`Copy upstream model ID ${model}`} aria-label={`Copy upstream model ID ${model}`} onClick={() => void copyModelId(model, 'Upstream model ID')}><Code2 size={15} /></button>}</div>
             {selected.includes(model) && <><label className="model-capability-toggle chat-capability-toggle" title="Allow this model on /v1/chat/completions"><input type="checkbox" checked={chatModels.includes(model)} onChange={() => toggleChatModel(model)} /><MessageSquareText size={14} /><span>Chat</span></label><label className="model-capability-toggle" title="Allow this model on /v1/images/generations"><input type="checkbox" checked={imageModels.includes(model)} onChange={() => toggleImageModel(model)} /><ImageIcon size={14} /><span>Image</span></label></>}
             <span className={`model-access-badge ${selected.includes(model) ? 'is-included' : ''}`}>{selected.includes(model) ? 'Included' : 'Hidden'}</span>
           </div>; })}
           <div className="virtual-spacer" style={{ height: Math.max(0, (visibleModels.length - endIndex) * modelRowHeight) }} />
           {!visibleModels.length && <div className="no-search-results">No model IDs match these filters.</div>}
         </div>
-        <div className="model-savebar"><span>{dirty ? 'Unsaved model selection changes' : 'Model selection is up to date'}</span><button className="button button-primary" onClick={() => void saveSelection()} disabled={!dirty || savingModels}>{savingModels ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{savingModels ? 'Saving…' : 'Save selection'}</button></div>
+        <div className="model-savebar"><span>{dirty ? 'Unsaved model or gateway ID changes' : 'Model settings are up to date'}</span><button className="button button-primary" onClick={() => void saveSelection()} disabled={!dirty || savingModels}>{savingModels ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}{savingModels ? 'Saving…' : 'Save model changes'}</button></div>
       </>}
     </section>
   </>;

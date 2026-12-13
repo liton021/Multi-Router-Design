@@ -14,6 +14,7 @@ type Provider = {
   name: string;
   baseUrl: string;
   modelAlias: string;
+  modelAliases: Record<string, string>;
   keys: string[];
   selectedModels: string[];
   chatModels: string[];
@@ -195,6 +196,9 @@ async function loadStore() {
       modelAlias: typeof item.modelAlias === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.modelAlias) && !usedAliases.has(item.modelAlias)
         ? (usedAliases.add(item.modelAlias), item.modelAlias)
         : uniqueModelAlias(typeof item.name === 'string' ? item.name : 'provider', usedAliases),
+      modelAliases: item.modelAliases && typeof item.modelAliases === 'object' && !Array.isArray(item.modelAliases)
+        ? Object.fromEntries(Object.entries(item.modelAliases).filter(([model, alias]) => typeof model === 'string' && typeof alias === 'string')) as Record<string, string>
+        : {},
       keys: Array.isArray(item.keys) ? item.keys : [],
       // Migrate configurations made before provider model selection existed.
       selectedModels: Array.isArray(item.selectedModels) ? item.selectedModels : (item.publicModel ? [item.publicModel] : []),
@@ -219,6 +223,7 @@ function publicProvider(provider: Provider) {
     name: provider.name,
     baseUrl: provider.baseUrl,
     modelAlias: provider.modelAlias,
+    modelAliases: provider.modelAliases ?? {},
     enabled: provider.enabled,
     health: providerHealth.get(provider.id) ?? { state: 'unknown', lastAttemptAt: null },
     keyCount: provider.keys.length,
@@ -299,6 +304,8 @@ function getModelRoutes(): ModelRoute[] {
   const routes: ModelRoute[] = [];
   const routeKeys = new Set<string>();
   const append = (id: string, upstreamModel: string, provider: Provider) => {
+    const customId = provider.modelAliases?.[upstreamModel];
+    if (customId && customId !== id) return;
     const key = `${id}\u0000${provider.id}\u0000${upstreamModel}`;
     if (routeKeys.has(key)) return;
     routeKeys.add(key);
@@ -321,6 +328,9 @@ function getModelRoutes(): ModelRoute[] {
       usedIds.add(id);
       append(id, entry.model, entry.provider);
     }
+  }
+  for (const provider of eligible) for (const [upstreamModel, customId] of Object.entries(provider.modelAliases ?? {})) {
+    if (provider.selectedModels.includes(upstreamModel)) append(customId, upstreamModel, provider);
   }
 
   const priority = new Map(eligible.map((provider, index) => [provider.id, index]));
@@ -400,7 +410,7 @@ app.post('/api/providers', asyncRoute(async (req, res) => {
   if (!['http:', 'https:'].includes(parsedUrl.protocol)) return res.status(400).json({ error: 'Base URL must use HTTP or HTTPS.' });
   const usedAliases = new Set(store.providers.map((item) => item.modelAlias));
   const provider: Provider = {
-    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), modelAlias: uniqueModelAlias(name.trim(), usedAliases), keys: [],
+    id: randomUUID(), name: name.trim(), baseUrl: cleanBaseUrl(baseUrl), modelAlias: uniqueModelAlias(name.trim(), usedAliases), modelAliases: {}, keys: [],
     selectedModels: [], chatModels: [], imageModels: [], availableModels: [], modelsFetchedAt: null, enabled: true, createdAt: new Date().toISOString(),
   };
   store.providers.push(provider);
@@ -422,7 +432,7 @@ app.put('/api/providers/reorder', asyncRoute(async (req, res) => {
 app.put('/api/providers/:id', asyncRoute(async (req, res) => {
   const provider = providerById(String(req.params.id));
   if (!provider) return res.status(404).json({ error: 'Provider not found.' });
-  const { name, baseUrl, enabled, selectedModels, chatModels, imageModels } = req.body ?? {};
+  const { name, baseUrl, enabled, selectedModels, chatModels, imageModels, modelAliases } = req.body ?? {};
   if (name !== undefined && (typeof name !== 'string' || !name.trim())) return res.status(400).json({ error: 'Provider name cannot be empty.' });
   if (baseUrl !== undefined) {
     if (typeof baseUrl !== 'string' || !baseUrl.trim()) return res.status(400).json({ error: 'Base URL cannot be empty.' });
@@ -450,17 +460,56 @@ app.put('/api/providers/:id', asyncRoute(async (req, res) => {
   if (imageModels !== undefined && imageModels.some((model: string) => !provider.availableModels.includes(model) || !resultingSelection.has(model))) {
     return res.status(400).json({ error: 'Only selected catalog models can be marked for image generation.' });
   }
+  const baseUrlChanged = baseUrl !== undefined && cleanBaseUrl(baseUrl) !== provider.baseUrl;
+  let nextModelAliases: Record<string, string> = Object.fromEntries(
+    Object.entries(provider.modelAliases ?? {}).filter(([model]) => resultingSelection.has(model)),
+  );
+  if (modelAliases !== undefined) {
+    if (!modelAliases || typeof modelAliases !== 'object' || Array.isArray(modelAliases)) {
+      return res.status(400).json({ error: 'Model aliases must be an object mapping selected upstream model IDs to gateway IDs.' });
+    }
+    const entries = Object.entries(modelAliases);
+    if (entries.some(([model, alias]) => !resultingSelection.has(model) || typeof alias !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(alias.trim()))) {
+      return res.status(400).json({ error: 'Aliases must map selected models to unique gateway IDs using letters, numbers, dot, underscore, colon, or hyphen (up to 128 characters).' });
+    }
+    const aliases = entries.map(([, alias]) => (alias as string).trim());
+    if (new Set(aliases).size !== aliases.length) return res.status(400).json({ error: 'Each selected model must have a unique gateway ID.' });
+    nextModelAliases = Object.fromEntries(entries.map(([model, alias]) => [model, (alias as string).trim()]));
+  }
+  if (baseUrlChanged) nextModelAliases = {};
+  const previousProviderStates = store.providers.map((item) => ({ provider: item, selectedModels: item.selectedModels, modelAliases: item.modelAliases, enabled: item.enabled, keys: item.keys }));
+  let futureRoutes: ModelRoute[];
+  try {
+    for (const item of store.providers) { item.enabled = true; if (!item.keys.length) item.keys = ['__route-validation__']; }
+    provider.selectedModels = [...resultingSelection];
+    provider.modelAliases = nextModelAliases;
+    futureRoutes = getModelRoutes();
+  } finally {
+    for (const previous of previousProviderStates) {
+      previous.provider.selectedModels = previous.selectedModels;
+      previous.provider.modelAliases = previous.modelAliases;
+      previous.provider.enabled = previous.enabled;
+      previous.provider.keys = previous.keys;
+    }
+  }
+  for (const [upstreamModel, alias] of Object.entries(nextModelAliases)) {
+    if (futureRoutes.some((route) => route.id === alias && (route.provider.id !== provider.id || route.upstreamModel !== upstreamModel))) {
+      return res.status(409).json({ error: `Gateway model ID "${alias}" is already in use by another model route.` });
+    }
+  }
   if (name !== undefined) provider.name = name.trim();
-  if (baseUrl !== undefined && cleanBaseUrl(baseUrl) !== provider.baseUrl) {
+  if (baseUrlChanged) {
     provider.baseUrl = cleanBaseUrl(baseUrl);
     provider.availableModels = [];
     provider.modelsFetchedAt = null;
     provider.selectedModels = [];
     provider.chatModels = [];
     provider.imageModels = [];
+    provider.modelAliases = {};
   }
   if (typeof enabled === 'boolean') provider.enabled = enabled;
   if (selectedModels !== undefined) provider.selectedModels = [...new Set(selectedModels as string[])];
+  provider.modelAliases = nextModelAliases;
   if (chatModels !== undefined) provider.chatModels = [...new Set(chatModels as string[])];
   else if (selectedModels !== undefined) provider.chatModels = [...provider.selectedModels];
   if (imageModels !== undefined) provider.imageModels = [...new Set(imageModels as string[])];

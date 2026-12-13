@@ -149,6 +149,23 @@ test('loopback gateway cycles all same-model keys up to 30 attempts and cancels 
     assert(attempts.slice(beforeImage).every((attempt) => attempt.path === '/v1/images/generations'));
     statusOverride = 0;
 
+    const aliasUpdate = await call(`/api/providers/${providers[0].id}`, 'PUT', { modelAliases: { [modelId]: 'friendly-chat-model' } });
+    assert.equal(aliasUpdate.status, 200);
+    assert.equal((await aliasUpdate.json()).provider.modelAliases[modelId], 'friendly-chat-model');
+    const modelCatalog = await call('/v1/models').then((response) => response.json());
+    assert(modelCatalog.data.some((model) => model.id === 'friendly-chat-model'));
+    assert(modelCatalog.data.some((model) => model.id === modelId), 'unrenamed provider routes remain available');
+    successfulKey = 'p1-k1';
+    const beforeAliasRequest = attempts.length;
+    assert.equal((await call('/v1/chat/completions', 'POST', { model: 'friendly-chat-model', messages: [{ role: 'user', content: 'alias test' }] })).status, 200);
+    assert.equal(attempts.length, beforeAliasRequest + 1);
+    assert.equal(attempts.at(-1).key, 'p1-k1');
+    assert.equal(JSON.parse(attempts.at(-1).body).model, modelId, 'custom gateway IDs must still forward the original upstream ID');
+    successfulKey = '';
+    assert.equal((await call(`/api/providers/${providers[1].id}`, 'PUT', { modelAliases: { [modelId]: 'provider-two-model' } })).status, 200);
+    assert.equal((await call(`/api/providers/${providers[0].id}`, 'PUT', { modelAliases: { [modelId]: 'provider-two-model' } })).status, 409, 'aliases cannot collide with another provider route');
+    assert.equal((await call(`/api/providers/${providers[0].id}`, 'PUT', { modelAliases: {} })).status, 200, 'clearing the alias restores the default gateway ID');
+
     const reportsText = await readFile(path.join(dataDir, 'request-reports.jsonl'), 'utf8');
     const reports = reportsText.trim().split('\n').map(JSON.parse);
     assert(!reportsText.includes('test image') && !reportsText.includes('cancel me'), 'reports must never contain prompts');
