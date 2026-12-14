@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, BarChart3, Boxes, Check, CheckCircle2,
-  ChevronLeft, ChevronRight, ChevronDown, CircleHelp, Clock3, Code2, Command, Copy, Ellipsis,
+  Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, Boxes, Check, CheckCircle2,
+  ChevronLeft, ChevronRight, Clock3, Code2, Copy, Ellipsis, BookOpen, Moon, Sun,
   Gauge, Image as ImageIcon, Images as ImagesIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal, ArrowUpDown, Link2, Maximize2,
-  Pencil, Trash2, TriangleAlert, X, Zap,
+  Pencil, Trash2, TriangleAlert, X, Zap, ArrowUpRight,
 } from 'lucide-react';
 
 type Provider = {
@@ -33,12 +33,17 @@ type Draft = { id?: string; name: string; baseUrl: string };
 const pagePaths: Record<Exclude<Page, 'API key detail' | 'Model detail'>, string> = {
   Overview: '/', Providers: '/provider', 'API keys': '/api-keys', Models: '/models', Chat: '/chat', Images: '/images', Library: '/library', Reports: '/reports', 'API access': '/api-access', Activity: '/activity',
 };
-const navItems: { label: Exclude<Page, 'API key detail' | 'Model detail'>; icon: typeof LayoutDashboard }[] = [
-  { label: 'Overview', icon: LayoutDashboard }, { label: 'Providers', icon: Route },
-  { label: 'API keys', icon: KeyRound }, { label: 'Models', icon: Boxes },
-  { label: 'Chat', icon: MessageSquareText }, { label: 'Images', icon: ImageIcon }, { label: 'Library', icon: ImagesIcon }, { label: 'Reports', icon: BarChart3 },
-  { label: 'API access', icon: Code2 }, { label: 'Activity', icon: ActivityIcon },
+type Section = keyof typeof pagePaths;
+const icons = {
+  Overview: LayoutDashboard, Providers: Route, 'API keys': KeyRound, Models: Boxes, 'API access': Code2,
+  Chat: MessageSquareText, Images: ImageIcon, Library: ImagesIcon, Reports: BarChart3, Activity: ActivityIcon,
+};
+const groups: { label: string; pages: Section[] }[] = [
+  { label: 'Gateway', pages: ['Overview', 'Providers', 'API keys', 'Models', 'API access'] },
+  { label: 'Playground', pages: ['Chat', 'Images', 'Library'] },
+  { label: 'Monitor', pages: ['Reports', 'Activity'] },
 ];
+const mobilePages: Section[] = ['Overview', 'Providers', 'Reports', 'Activity'];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
 const MODEL_ROW_HEIGHT_DESKTOP = 62;
 const MODEL_ROW_HEIGHT_MOBILE = 100;
@@ -91,6 +96,35 @@ function timeAgo(value: string) {
 }
 function initials(name: string) { return name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase(); }
 
+function ThemeButton() {
+  const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
+  const title = dark ? 'Use light theme' : 'Use dark theme';
+  function toggle() {
+    const theme = dark ? 'light' : 'dark';
+    document.documentElement.dataset.theme = theme;
+    setDark(!dark);
+    try { localStorage.setItem('router-theme', theme); } catch { /* Storage is optional. */ }
+  }
+  return <button className="icon-button" onClick={toggle} title={title} aria-label={title}>{dark ? <Sun /> : <Moon />}</button>;
+}
+
+function Dialog({ label, children, onClose, className = '', busy = false }: {
+  label: string; children: React.ReactNode; onClose: () => void; className?: string; busy?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    if (window.matchMedia('(pointer: fine)').matches) dialog.querySelector('input')?.focus();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className={className} aria-label={label}
+    onCancel={(e) => { e.preventDefault(); if (!busy) onClose(); }}
+    onClick={(e) => { if (!busy && e.target === e.currentTarget) onClose(); }}>
+    {children}
+  </dialog>;
+}
+
 export default function App() {
   const [pathname, setPathname] = useState(window.location.pathname);
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -100,6 +134,8 @@ export default function App() {
   const [modal, setModal] = useState(false);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
   const [mobileNav, setMobileNav] = useState(false);
@@ -108,12 +144,18 @@ export default function App() {
 
   const navigate = useCallback((to: string) => {
     if (window.location.pathname !== to) window.history.pushState({}, '', to);
-    setPathname(to);
+    setPathname(window.location.pathname);
+    setSearch('');
     setMobileNav(false);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo(0, 0);
   }, []);
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () => {
+      setPathname(window.location.pathname);
+      setMobileNav(false);
+      setModal(false);
+      setSearch('');
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -161,14 +203,15 @@ export default function App() {
       ...current,
       providerCount: next.length,
       activeCount: next.filter((item) => item.enabled && item.keyCount > 0 && item.selectedModels.length > 0).length,
+      ready: next.some((item) => item.enabled && item.keyCount > 0 && item.selectedModels.length > 0),
       keyCount: next.reduce((total, item) => total + item.keyCount, 0),
       modelCount: new Set(next.filter((item) => item.enabled && item.keyCount > 0).flatMap((item) => item.selectedModels)).size,
     } : current);
   }
-  function openAdd() { setDraft(emptyDraft); setModal(true); }
-  function openEdit(provider: Provider) { setDraft({ id: provider.id, name: provider.name, baseUrl: provider.baseUrl }); setModal(true); }
+  function openAdd() { setSaveError(''); setDraft(emptyDraft); setModal(true); }
+  function openEdit(provider: Provider) { setSaveError(''); setDraft({ id: provider.id, name: provider.name, baseUrl: provider.baseUrl }); setModal(true); }
   async function saveProvider(event: React.FormEvent) {
-    event.preventDefault(); setSaving(true);
+    event.preventDefault(); setSaving(true); setSaveError('');
     try {
       const payload = { name: draft.name, baseUrl: draft.baseUrl };
       if (draft.id) {
@@ -179,7 +222,7 @@ export default function App() {
         updateProviderState(result.provider); setModal(false); setToast('Provider added — add an API key next');
         navigate(`/api-keys/${result.provider.id}`);
       }
-    } catch (cause) { setToast(cause instanceof Error ? cause.message : 'Could not save provider'); }
+    } catch (cause) { setSaveError(cause instanceof Error ? cause.message : 'Could not save provider'); }
     finally { setSaving(false); }
   }
   async function toggleProvider(provider: Provider) {
@@ -203,7 +246,7 @@ export default function App() {
     try {
       await api(`/api/providers/${provider.id}`, { method: 'DELETE' });
       const next = providers.filter((item) => item.id !== provider.id); setProviders(next);
-      setStatus((current) => current ? { ...current, providerCount: next.length, activeCount: next.filter((item) => item.enabled && item.keyCount > 0 && item.selectedModels.length > 0).length, keyCount: next.reduce((total, item) => total + item.keyCount, 0), modelCount: new Set(next.filter((item) => item.enabled && item.keyCount > 0).flatMap((item) => item.selectedModels)).size } : current);
+      await refresh();
       setToast('Provider removed'); if (pathname.includes(provider.id)) navigate(pathname.startsWith('/api-keys/') ? '/api-keys' : pathname.startsWith('/models/') ? '/models' : '/provider');
     } catch (cause) { setToast(cause instanceof Error ? cause.message : 'Could not remove provider'); }
   }
@@ -217,41 +260,60 @@ export default function App() {
   }
   function linkClick(path: string) { return (event: React.MouseEvent<HTMLAnchorElement>) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigate(path); }; }
 
+  const section = page === 'API key detail' ? 'API keys' : page === 'Model detail' ? 'Models' : page;
+  const brand = <a className="brand" href="/" onClick={linkClick('/')}><img src="/mark.svg" alt="" />Multi Router</a>;
+  const connection = <span className="connection-state"><i className={`live-dot ${error ? 'offline' : !status?.ready ? 'idle' : ''}`} />
+    {error ? 'Gateway offline' : !status ? 'Connecting…' : status.ready ? 'Gateway online' : 'Setup incomplete'}
+  </span>;
+  function navLink(label: Section) {
+    const Icon = icons[label];
+    return <a key={label} href={pagePaths[label]} className="nav-link" aria-current={section === label ? 'page' : undefined}
+      onClick={linkClick(pagePaths[label])}><Icon size={19} />{label}</a>;
+  }
+  const navigation = <nav className="main-nav" aria-label="All pages">
+    {groups.map(({ label, pages }) => <div key={label}><h2>{label}</h2>{pages.map(navLink)}</div>)}
+  </nav>;
   if (page === 'Images') return <ImagesPage navigate={navigate} />;
   return <div className="app-shell">
-    <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
-      <a href="/" className="brand brand-link" onClick={linkClick('/')}><span className="brand-mark"><Route size={20} strokeWidth={2.4} /></span><span>multi<span className="brand-light">router</span></span><span className="brand-beta">BETA</span></a>
-      <div className="workspace-label">Workspace</div>
-      <div className="workspace-card"><div className="workspace-avatar">L</div><div className="workspace-copy"><strong>Local gateway</strong><span>Personal workspace</span></div><ChevronDown size={15} /></div>
-      <div className="workspace-label nav-caption">Routes and tools</div>
-      <nav className="main-nav">{navItems.map(({ label, icon: Icon }) => <a key={label} href={pagePaths[label]} className={`nav-link ${page === label || (label === 'Models' && page === 'Model detail') || (label === 'API keys' && page === 'API key detail') ? 'active' : ''}`} onClick={linkClick(pagePaths[label])}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{label === 'Providers' && providers.length > 0 && <span className="nav-count">{providers.length}</span>}</a>)}</nav>
-      <div className="sidebar-bottom">
-        <div className="local-card"><div className="local-head"><span className="live-dot" />On this device</div><p>Your keys stay on this device. Nothing is sent to Multi-Router.</p><div className="local-line"><LockKeyhole size={13} /> Private by design</div></div>
-        <a className="nav-link help-link" href="/api-access" onClick={linkClick('/api-access')}><CircleHelp size={17} /><span>Quick start guide</span><ArrowUpRight size={14} /></a>
-        <div className="user-profile"><div className="profile-avatar">Y</div><div className="profile-copy"><strong>Your workspace</strong><span>Running on this device</span></div><Ellipsis size={18} /></div>
-      </div>
+    <aside className="sidebar">
+      {brand}{navigation}
+      <a className="nav-link help-link" href="/api-access" onClick={linkClick('/api-access')}><BookOpen size={18} />Setup guide<ArrowUpRight size={16} /></a>
     </aside>
-    {mobileNav && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
+    <nav className="mobile-tabs" aria-label="Quick navigation">
+      {mobilePages.map(navLink)}
+      <button className="nav-link" aria-expanded={mobileNav} aria-current={!mobilePages.includes(section) ? 'page' : undefined} onClick={() => setMobileNav(true)}><Ellipsis size={19} />More</button>
+    </nav>
+    {mobileNav && <Dialog label="Navigation" className="mobile-drawer" onClose={() => setMobileNav(false)}>
+      <div><div className="drawer-head">{connection}<button className="icon-button" aria-label="Close menu" onClick={() => setMobileNav(false)}><X /></button></div>{navigation}</div>
+    </Dialog>}
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu icon-button" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-sep">/</span><strong>{page === 'Model detail' || page === 'API key detail' ? detailProvider?.name || 'Provider' : page}</strong></div><div className="topbar-right"><div className="connection-state"><span className={`live-dot ${error ? 'offline' : ''}`} />{error ? 'Gateway offline' : !status ? 'Connecting…' : status.ready ? 'Gateway online' : 'No routes configured'}</div><button className="icon-button" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="top-avatar">Y</button></div></header>
-      <div className="content-wrap">
+      <header className="topbar">
+        {brand}{connection}
+        <div className="topbar-right">
+          <button className="icon-button" aria-label="Refresh gateway" title="Refresh gateway" disabled={refreshing}
+            onClick={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }}><RefreshCw className={refreshing ? 'spin' : ''} /></button>
+          <ThemeButton />
+          <button className="icon-button mobile-menu" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu /></button>
+        </div>
+      </header>
+      <div className="content-wrap" key={page}>
         {error && <div className="notice notice-error"><TriangleAlert size={16} /><span>{error} Check that the API server is running.</span><button onClick={() => void refresh()}>Retry</button></div>}
         {page === 'Overview' && <Overview providers={providers} activity={activity} status={status} gatewayUrl={gatewayUrl} navigate={navigate} onAdd={openAdd} onCopy={copy} loading={loading} />}
         {page === 'Providers' && <ProvidersPage providers={filteredProviders} allProviders={providers} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/models/${provider.id}`)} onToggle={toggleProvider} onRemove={removeProvider} onMove={moveProvider} loading={loading} />}
-        {page === 'API keys' && <ApiKeysPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/api-keys/${provider.id}`)} loading={loading} />}
+        {page === 'API keys' && <ApiKeysPage providers={filteredProviders} query={search} setQuery={setSearch} onAdd={openAdd} onOpen={(provider) => navigate(`/api-keys/${provider.id}`)} loading={loading} />}
         {page === 'API key detail' && detailProvider && <ApiKeysDetail key={detailProvider.id} provider={detailProvider} onBack={() => navigate('/api-keys')} onUpdate={updateProviderState} onTest={() => void testProvider(detailProvider)} onEdit={() => openEdit(detailProvider)} onBrowseModels={() => navigate(`/models/${detailProvider.id}`)} onToast={setToast} />}
         {page === 'Models' && <ModelsPage providers={filteredProviders} query={search} setQuery={setSearch} onOpen={(provider) => navigate(`/models/${provider.id}`)} onAdd={openAdd} loading={loading} />}
         {page === 'Model detail' && detailProvider && <ProviderModels key={detailProvider.id} provider={detailProvider} allProviders={providers} onBack={() => navigate('/models')} onEdit={() => openEdit(detailProvider)} onManageKeys={() => navigate(`/api-keys/${detailProvider.id}`)} onUpdate={updateProviderState} onToast={setToast} />}
         {(page === 'Model detail' || page === 'API key detail') && !detailProvider && !loading && <div className="not-found panel"><div className="empty-icon"><Route size={19} /></div><h2>Provider not found</h2><p>This provider may have been removed or the link is incorrect.</p><button className="button button-secondary" onClick={() => navigate(page === 'API key detail' ? '/api-keys' : '/models')}>Back to {page === 'API key detail' ? 'API keys' : 'models'}</button></div>}
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
-        {page === 'Chat' && <ChatPage />}
+        {page === 'Chat' && <ChatPage navigate={navigate} />}
         {page === 'Library' && <LibraryPage navigate={navigate} />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
     </main>
-    {modal && <ProviderModal draft={draft} setDraft={setDraft} saving={saving} onClose={() => setModal(false)} onSave={saveProvider} provider={providers.find((item) => item.id === draft.id)} />}
-    {toast && <div className="toast"><CheckCircle2 size={17} />{toast}</div>}
+    {modal && <ProviderModal draft={draft} setDraft={setDraft} saving={saving} onClose={() => setModal(false)} onSave={saveProvider} error={saveError} />}
+    {toast && <div className="toast" role="status">{toast}</div>}
   </div>;
 }
 
@@ -265,50 +327,74 @@ function Overview({ providers, activity, status, gatewayUrl, navigate, onAdd, on
   const ready = providers.filter((provider) => provider.enabled && provider.keyCount > 0 && provider.selectedModels.length > 0);
   const completedRequests = groupRequests(activity);
   const successRate = completedRequests.length ? Math.round((completedRequests.filter((request) => request.result === 'success').length / completedRequests.length) * 100) : null;
+  const first = providers.find((item) => item.enabled && item.keyCount) ?? providers.find((item) => item.enabled) ?? providers[0];
+  const steps = [
+    { label: 'Connect a provider', icon: Route, done: !!first, open: () => first ? navigate('/provider') : onAdd() },
+    { label: 'Add an API key', icon: KeyRound, done: !!first?.keyCount, open: () => first ? navigate(`/api-keys/${first.id}`) : onAdd() },
+    { label: 'Choose models', icon: Boxes, done: !!first?.selectedModels.length, open: () => first ? navigate(`/models/${first.id}`) : onAdd() },
+  ];
   return <>
-    <PageHeading eyebrow="YOUR AI CONTROL PLANE" title="Good things, routed." subtitle="One endpoint. All your AI providers. Zero key juggling." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Connect provider</button>} />
-    <section className="welcome-banner relay-hero">
-      <div className="relay-hero-copy">
-        <div className="relay-signal-row"><span className={`relay-signal-dot ${status?.ready ? 'is-live' : ''}`} />{status?.ready ? `${status.activeCount} active route${status.activeCount === 1 ? '' : 's'}` : 'Your local gateway is standing by'}</div>
-        <h2>One address.<br />Every route in reach.</h2>
-        <p>{status?.ready ? 'Send requests to one local endpoint. Multi-Router handles provider and key failover on this device.' : 'Connect a provider, pick the models you need, and keep the rest of your setup on this device.'}</p>
-        <div className="relay-hero-endpoint"><span>API base</span><code>{gatewayUrl}</code><button onClick={() => onCopy(gatewayUrl, 'Gateway URL copied')} aria-label="Copy gateway base URL"><Copy size={15} /></button></div>
-        <button className="banner-link" onClick={() => navigate(providers.length ? '/models' : '/provider')}>{providers.length ? 'Configure models' : 'Connect a provider'}<ArrowRight size={15} /></button>
+    <PageHeading eyebrow="" title="Overview" subtitle="Your local gateway at a glance." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} />Add provider</button>} />
+    <section className="gateway-banner">
+      <div className="gateway-copy">
+        <h2>Gateway endpoint</h2>
+        <p>Use this base URL in any OpenAI-compatible app.</p>
+        <div className="gateway-url">
+          <code>{gatewayUrl}</code>
+          <button onClick={() => onCopy(gatewayUrl, 'Gateway URL copied')}><Copy size={15} />Copy URL</button>
+        </div>
+        <button className="text-button" onClick={() => navigate('/api-access')}><BookOpen size={16} />Setup guide<ArrowRight size={16} /></button>
       </div>
-      <div className="relay-network" aria-hidden="true">
-        <svg viewBox="0 0 420 230" preserveAspectRatio="xMidYMid meet"><path d="M120 115H204C244 115 244 44 287 44H367M204 115H367M204 115C244 115 244 186 287 186H367"/><circle cx="204" cy="115" r="4"/><circle cx="287" cy="44" r="3"/><circle cx="287" cy="115" r="3"/><circle cx="287" cy="186" r="3"/></svg>
-        <div className="relay-network-core"><Route size={20} /><span>Local gateway</span><code>127.0.0.1</code></div>
-        {[0, 1, 2].map((index) => { const provider = providers[index]; return <div className={`relay-provider-node relay-provider-node-${index} ${provider ? '' : 'relay-provider-node-empty'}`} key={provider?.id ?? `empty-${index}`}><span className="relay-node-mark">{provider ? initials(provider.name) : <span />}</span><span>{provider?.name ?? (index === 0 && !providers.length ? 'Your provider' : 'Route slot')}</span></div>; })}
-        <div className="relay-network-caption"><span /> Requests stay on this device until routed</div>
-      </div>
+      <img src="/router.svg" alt="" />
     </section>
-    <div className="stat-grid">
-      <StatCard icon={Route} label="Ready providers" value={String(status?.activeCount ?? ready.length).padStart(2, '0')} note="Configured routes (upstream health shown per provider)" tone="violet" />
-      <StatCard icon={KeyRound} label="API keys" value={String(status?.keyCount ?? providers.reduce((total, item) => total + item.keyCount, 0)).padStart(2, '0')} note="Stored locally on device" tone="amber" />
-      <StatCard icon={Command} label="Selected models" value={String(status?.modelCount ?? new Set(ready.filter((item) => item.keyCount > 0).flatMap((item) => item.selectedModels)).size).padStart(2, '0')} note="Only selected models are exposed" tone="blue" />
-      <StatCard icon={Gauge} label="Request success" value={successRate === null ? '—' : `${successRate}%`} note={completedRequests.length ? `Last ${completedRequests.length} gateway requests` : 'Waiting for first request'} tone="green" />
+    <section className="panel stat-grid" aria-label="Gateway summary">
+      <StatCard icon={Route} label="Ready providers" value={status?.activeCount} open={() => navigate('/provider')} />
+      <StatCard icon={KeyRound} label="API keys" value={status?.keyCount} open={() => navigate('/api-keys')} />
+      <StatCard icon={Boxes} label="Active models" value={status?.modelCount} open={() => navigate('/models')} />
+      <StatCard icon={Gauge} label="Recent success" value={successRate === null ? '—' : `${successRate}%`} open={() => navigate('/reports')} />
+    </section>
+    <div className="bottom-grid">
+      <section className="panel">
+        <div className="panel-heading">
+          <h2>{ready.length ? 'Providers' : 'Get started'}</h2>
+          {providers.length > 0 && <button className="text-button" onClick={() => navigate('/provider')}>Manage<ArrowRight size={15} /></button>}
+        </div>
+        {loading ? <div className="loading-card"><LoaderCircle className="spin" size={18} />Loading providers…</div>
+          : !ready.length ? steps.map(({ label, icon: Icon, done, open }) => (
+            <button key={label} className="setup-step" onClick={open}>
+              <span className="step-icon">{done ? <CheckCircle2 size={18} /> : <Icon size={18} />}</span>
+              {label}<ChevronRight size={17} />
+            </button>
+          )) : providers.slice(0, 4).map((provider) => <ProviderCard key={provider.id} provider={provider} onOpen={() => navigate(`/models/${provider.id}`)} />)}
+      </section>
+      <section className="panel recent-panel">
+        <div className="panel-heading"><h2>Recent activity</h2><button className="text-button" onClick={() => navigate('/activity')}>View all<ArrowRight size={15} /></button></div>
+        {activity.length ? completedRequests.slice(0, 4).map((request) => <ActivityRow key={request.requestId} request={request} />)
+          : <div className="empty-activity"><div className="empty-icon"><ActivityIcon size={22} /></div><h3>No requests yet</h3><p>Send a message or generate an image to see it here.</p></div>}
+      </section>
     </div>
-    <div className="section-heading"><div><h2>Connected providers</h2><p>Manage provider credentials and model access in their dedicated pages</p></div><button className="text-button" onClick={() => navigate('/provider')}>View all <ArrowRight size={15} /></button></div>
-    {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading your workspace…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="provider-grid">{providers.slice(0, 4).map((provider) => <ProviderCard key={provider.id} provider={provider} onOpen={() => navigate(`/models/${provider.id}`)} />)}</div>}
-    <div className="bottom-grid"><div className="panel recent-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Latest requests through your gateway</p></div><button className="icon-button" aria-label="View all activity" onClick={() => navigate('/activity')}><ArrowUpRight size={16} /></button></div>{activity.length === 0 ? <div className="empty-activity"><div className="empty-icon"><ActivityIcon size={18} /></div><div><strong>No activity just yet</strong><span>Requests will show here after they start flowing.</span></div></div> : completedRequests.slice(0, 4).map((request) => <ActivityRow key={request.requestId} request={request} />)}</div>
-      <div className="panel endpoint-panel"><div className="panel-heading"><div><h2>Your API endpoint</h2><p>Use this URL in any OpenAI-compatible client</p></div><div className="endpoint-icon"><Code2 size={17} /></div></div><div className="endpoint-box"><span>{gatewayUrl}</span><button onClick={() => onCopy(gatewayUrl, 'Gateway URL copied')} aria-label="Copy gateway URL"><Copy size={15} /></button></div><div className="endpoint-foot"><span><span className="live-dot" /> Ready to receive requests</span><button className="text-button text-button-small" onClick={() => navigate('/api-access')}>Setup guide <ArrowRight size={13} /></button></div></div></div>
   </>;
 }
-function StatCard({ icon: Icon, label, value, note, tone }: { icon: typeof Route; label: string; value: string; note: string; tone: string }) {
-  return <div className="stat-card"><div className={`stat-icon ${tone}`}><Icon size={17} /></div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-note">{note}</div></div>;
+function StatCard({ icon: Icon, label, value, open }: { icon: typeof Route; label: string; value?: string | number; open: () => void }) {
+  return <button className="stat-card" onClick={open}><span><Icon size={17} />{label}</span><strong>{value ?? '—'}</strong></button>;
 }
 function EmptyProviders({ onAdd }: { onAdd: () => void }) {
-  return <div className="empty-state"><div className="empty-illustration"><div className="empty-circle"><Route size={26} /></div><div className="empty-spark spark-a">✦</div><div className="empty-spark spark-b">✳</div></div><h3>Nothing connected. Yet.</h3><p>Add a provider with its name and base URL. Then manage credentials in API keys and model access in Models.</p><button className="button button-secondary" onClick={onAdd}><Plus size={16} /> Connect your first provider</button><div className="security-note"><LockKeyhole size={13} /> Your API keys stay local on this device</div></div>;
+  return <div className="empty-state"><div className="empty-icon"><Route /></div><h3>Connect your first provider</h3><p>Start with a name and base URL, then add a key and select the models you want.</p><button className="button button-secondary" onClick={onAdd}><Plus size={16} />Add provider</button></div>;
 }
 function ProviderCard({ provider, onOpen }: { provider: Provider; onOpen: () => void }) {
-  return <button className={`provider-card provider-card-button ${!provider.enabled ? 'provider-disabled' : ''}`} onClick={onOpen}><div className="provider-top"><div className="provider-logo">{initials(provider.name)}</div><div className="provider-title"><strong>{provider.name}</strong><span>{shortUrl(provider.baseUrl)}</span></div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><div className="provider-model"><span>Models selected</span><strong>{provider.selectedModels.length ? `${provider.selectedModels.length} model${provider.selectedModels.length === 1 ? '' : 's'} enabled` : 'No models selected yet'}</strong></div><div className="provider-divider" /><div className="provider-footer"><span className="key-count"><Route size={14} />{provider.enabled && provider.keyCount && provider.selectedModels.length ? 'Configured route' : provider.enabled ? 'Setup incomplete' : 'Paused'}</span><span className={`provider-health provider-health-${provider.health?.state ?? 'unknown'}`} title={provider.health?.lastError ?? 'Health is updated by tests and gateway requests'}><i />{provider.health?.state ?? 'Health unknown'}</span><span className="provider-open-link">Browse models <ArrowRight size={13} /></span></div></button>;
+  const state = !provider.enabled ? 'Paused' : !provider.keyCount || !provider.selectedModels.length ? 'Incomplete' : provider.health?.state ?? 'unknown';
+  return <button className="provider-card" onClick={onOpen}>
+    <span className="provider-logo">{initials(provider.name)}</span>
+    <span className="provider-title"><strong>{provider.name}</strong><small>{shortUrl(provider.baseUrl)} · {provider.selectedModels.length} models</small></span>
+    <span className={`status-pill ${state}`} title={provider.health?.lastError}>{state}</span><ChevronRight size={16} />
+  </button>;
 }
 function ProvidersPage({ providers, allProviders, query, setQuery, onAdd, onOpen, onToggle, onRemove, onMove, loading }: {
   providers: Provider[]; allProviders: Provider[]; query: string; setQuery: (value: string) => void; onAdd: () => void; onOpen: (provider: Provider) => void;
   onToggle: (provider: Provider) => void; onRemove: (provider: Provider) => void; onMove: (provider: Provider, delta: number) => void; loading: boolean;
 }) {
-  return <><PageHeading eyebrow="ROUTING CONFIGURATION" title="Providers" subtitle="Add upstream APIs with just a name and base URL. Keys and model access have their own pages." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add provider</button>} />
-    <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Search providers or model IDs…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status"><span className="live-dot" />{providers.filter((provider) => provider.enabled).length} enabled</div></div>
+  return <><PageHeading eyebrow="ROUTING CONFIGURATION" title="Providers" subtitle="Manage connections and set the order for failover." action={<button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add provider</button>} />
+    <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input type="search" aria-label="Search providers or model IDs" placeholder="Find provider or model" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status"><span className="live-dot" />{providers.filter((provider) => provider.enabled).length} enabled</div></div>
     {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <EmptyProviders onAdd={onAdd} /> : <div className="provider-list">{providers.map((provider) => { const index = allProviders.findIndex((item) => item.id === provider.id); return <div className="provider-row provider-row-clickable" key={provider.id} onClick={() => onOpen(provider)}><div className="provider-logo">{initials(provider.name)}</div><div className="provider-row-main"><div className="provider-row-title"><strong>{provider.name}</strong><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><span className="provider-url">{provider.baseUrl}</span><div className="provider-row-meta"><span><Route size={13} /> Fallback priority {index + 1} · first route tried first</span></div></div><div className="provider-priority-controls" onClick={(event) => event.stopPropagation()}><button className="icon-button" aria-label={`Move ${provider.name} higher priority`} disabled={index === 0} onClick={() => onMove(provider, -1)}><ArrowUp size={16} /></button><button className="icon-button" aria-label={`Move ${provider.name} lower priority`} disabled={index === allProviders.length - 1} onClick={() => onMove(provider, 1)}><ArrowDown size={16} /></button></div><button className={`toggle ${provider.enabled ? 'toggle-on' : ''}`} onClick={(event) => { event.stopPropagation(); onToggle(provider); }} aria-label={provider.enabled ? 'Pause provider' : 'Enable provider'}><span /></button><div className="row-menu"><button className="icon-button" aria-label={`Open ${provider.name}`} onClick={(event) => { event.stopPropagation(); onOpen(provider); }}><Settings2 size={16} /></button><button className="icon-button danger-hover" aria-label={`Remove ${provider.name}`} onClick={(event) => { event.stopPropagation(); onRemove(provider); }}><Trash2 size={16} /></button></div></div>; })}</div>}
     <div className="info-strip"><ShieldCheck size={17} /><div><strong>Your credentials remain yours.</strong><span>Keys are stored in a private local file with restricted permissions and are never displayed again.</span></div><LockKeyhole size={16} className="info-lock" /></div>
   </>;
@@ -323,10 +409,10 @@ function ModelsPage({ providers, query, setQuery, onOpen, onAdd, loading }: {
   </>;
 }
 
-function ApiKeysPage({ providers, query, setQuery, onOpen, loading }: {
-  providers: Provider[]; query: string; setQuery: (value: string) => void; onOpen: (provider: Provider) => void; loading: boolean;
+function ApiKeysPage({ providers, query, setQuery, onOpen, onAdd, loading }: {
+  providers: Provider[]; query: string; setQuery: (value: string) => void; onOpen: (provider: Provider) => void; onAdd: () => void; loading: boolean;
 }) {
-  return <><PageHeading eyebrow="CREDENTIALS" title="API keys" subtitle="Choose a provider to view, add, or remove its API keys." />
+  return <><PageHeading eyebrow="CREDENTIALS" title="API keys" subtitle="Choose a provider to manage keys and their fallback order." action={<button className="button button-primary" onClick={onAdd}><Plus size={16} />Add provider</button>} />
     <div className="providers-toolbar"><div className="search-wrap"><Search size={16} /><input placeholder="Search providers…" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-status">{providers.length} provider{providers.length === 1 ? '' : 's'}</div></div>
     {loading && providers.length === 0 ? <div className="loading-card"><LoaderCircle className="spin" size={20} /> Loading providers…</div> : providers.length === 0 ? <div className="empty-state"><div className="empty-icon"><KeyRound size={19} /></div><h3>No providers yet</h3><p>Add a provider first. Then come back here to manage its keys.</p></div> : <div className="model-provider-grid">{providers.map((provider) => <button key={provider.id} className="model-provider-card" onClick={() => onOpen(provider)}><div className="model-provider-top"><div className="provider-logo">{initials(provider.name)}</div><span className={`status-pill ${provider.enabled ? 'status-on' : 'status-off'}`}><i />{provider.enabled ? 'Enabled' : 'Paused'}</span></div><h3>{provider.name}</h3><span className="provider-url">{shortUrl(provider.baseUrl)}</span><div className="key-page-count"><KeyRound size={15} /><strong>{provider.keyCount}</strong><span>saved API key{provider.keyCount === 1 ? '' : 's'}</span></div><div className="provider-divider" /><span className="model-card-link">Manage API keys <ArrowRight size={14} /></span></button>)}</div>}
   </>;
@@ -610,10 +696,25 @@ function ReportStat({ icon: Icon, label, value, note, tone }: {icon: typeof Acti
 type ReportLine = {key:'successes'|'failures'|'inputTokens'|'outputTokens';label:string;color:string};
 function ReportLineChart({title,series,lines}:{title:string;series:ReportData['series'];lines:ReportLine[]}) {
   const max=Math.max(1,...series.flatMap((point)=>lines.map((line)=>point[line.key])));
-  const x=(index:number)=>series.length<2?400:32+(index/(series.length-1))*736;
-  const y=(value:number)=>174-(value/max)*144;
+  const x=(index:number)=>series.length<2?220:45+(index/(series.length-1))*346;
+  const y=(value:number)=>135-(value/max)*120;
   const labelIndexes=new Set(series.length<=6?series.map((_,i)=>i):[0,Math.floor((series.length-1)/4),Math.floor((series.length-1)/2),Math.floor((series.length-1)*3/4),series.length-1]);
-  return <section className="panel report-chart-card"><div className="report-chart-heading"><h2>{title}</h2><div>{lines.map((line)=><span key={line.key}><i style={{background:line.color}}/>{line.label}</span>)}</div></div>{!series.length?<div className="chart-no-data">Waiting for requests</div>:<><svg className="report-chart-svg" viewBox="0 0 800 200" role="img" aria-label={title}>{[0,1,2,3].map((n)=><g key={n}><line x1="30" x2="775" y1={30+n*48} y2={30+n*48} stroke="#edf0f3"/><text x="4" y={34+n*48} fill="#9aa3ad" fontSize="10">{Math.round(max*(3-n)/3)}</text></g>)}{lines.map((line)=><polyline key={line.key} points={series.map((point,index)=>`${x(index)},${y(point[line.key])}`).join(' ')} fill="none" stroke={line.color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round"/>)}{lines.flatMap((line)=>series.map((point,index)=><circle key={`${line.key}-${index}`} cx={x(index)} cy={y(point[line.key])} r="3" fill={line.color}/>))}</svg><div className="report-chart-labels">{series.map((point,index)=>labelIndexes.has(index)?<span key={point.key}>{point.label}</span>:<span key={point.key}/>)}</div></>}</section>;
+  const ticks = Math.min(3, max);
+  const formatter = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+  return <section className="panel report-chart-card">
+    <div className="report-chart-heading"><h2>{title}</h2><div>{lines.map((line) => <span key={line.key}><i style={{ background: line.color }}/>{line.label}</span>)}</div></div>
+    {!series.length ? <div className="chart-no-data">Waiting for requests</div> : <>
+      <svg className="report-chart-svg" viewBox="0 0 400 145" role="img" aria-label={title}>
+        {Array.from({length: ticks + 1}, (_, i) => {
+          const tick = Math.round(max * i / ticks);
+          return <g key={tick}><line x1="45" x2="391" y1={y(tick)} y2={y(tick)} /><text x="37" y={y(tick)+4} textAnchor="end" fontSize="12">{formatter.format(tick)}</text></g>;
+        })}
+        {lines.map((line) => <polyline key={line.key} points={series.map((point,index) => `${x(index)},${y(point[line.key])}`).join(' ')} fill="none" stroke={line.color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round"/>)}
+        {lines.flatMap((line) => series.map((point,index) => <circle key={`${line.key}-${index}`} cx={x(index)} cy={y(point[line.key])} r="2.5" fill={line.color}><title>{point.label} · {line.label} {point[line.key]}</title></circle>))}
+      </svg>
+      <div className="report-chart-labels">{series.map((point,index) => labelIndexes.has(index) && <span key={point.key}>{point.label}</span>)}</div>
+    </>}
+  </section>;
 }
 type BreakdownRow={name:string;requests:number;successes:number;failures:number;inputTokens:number;outputTokens:number};
 function ReportBreakdown({title,empty,rows}:{title:string;empty:string;rows:BreakdownRow[]}) {
@@ -624,7 +725,7 @@ function ReportRecordRow({record}:{record:RequestReport}) {
 }
 type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string;capabilities?:string[]};
 type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
-function ChatPage() {
+function ChatPage({ navigate }: { navigate: (path: string) => void }) {
   const [models, setModels] = useState<ChatModel[]>([]);
   const [model, setModel] = useState('');
   const [messages, setMessages] = useState<ChatLine[]>([]);
@@ -646,7 +747,10 @@ function ChatPage() {
     finally { setLoadingModels(false); }
   }, []);
   useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, sending]);
+  useEffect(() => {
+    const list = endRef.current?.parentElement;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [messages, sending]);
 
   async function sendMessage(event?: React.FormEvent) {
     event?.preventDefault();
@@ -682,9 +786,18 @@ function ChatPage() {
     ? <button className="button button-secondary" onClick={() => requestController.current?.abort()}><X size={15}/> Stop response</button>
     : <button className="button button-secondary" onClick={clearChat} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>} />
     <section className="panel chat-playground">
-      <div className="chat-toolbar"><label><span>Model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : item.owned_by === 'multi-router' ? ' · pooled failover' : ''}</option>)}</select></label><button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>{selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}</div>
+      <div className="chat-toolbar">
+        <label><span>Model</span>
+          <select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>
+            {!models.length && <option value="">{loadingModels ? 'Loading…' : 'No models'}</option>}
+            {models.map((item) => <option key={item.id} value={item.id}>{item.id}</option>)}
+          </select>
+        </label>
+        <button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>
+        {selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}
+      </div>
       {modelError && <div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={() => void loadModels()}>Retry</button></div>}
-      {!loadingModels && !models.length && !modelError && <div className="chat-empty"><Boxes size={22}/><strong>No chat models enabled</strong><span>Open Models and enable the Chat capability for at least one selected model.</span></div>}
+      {!loadingModels && !models.length && !modelError && <div className="chat-empty"><div className="empty-icon"><MessageSquareText /></div><h2>No chat models enabled</h2><p>Select a model and turn on Chat to start a conversation.</p><button className="button button-primary" onClick={() => navigate('/models')}>Choose models <ArrowRight size={16} /></button></div>}
       <div className="chat-messages">{messages.length === 0 && !loadingModels && models.length > 0 && <div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={() => setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role === 'user' ? 'You' : 'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage && <small>{message.usage}</small>}</article>)}{sending && <article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Trying providers · stop any time…</div></article>}<div ref={endRef}/></div>
       {error && <div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
       <form className="chat-composer" onSubmit={(event) => void sendMessage(event)}><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder={models.length ? 'Message your model…' : 'Select a model to start'} disabled={!model || sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim() || !model || sending}>{sending ? <LoaderCircle size={16} className="spin"/> : <Send size={16}/>}Send</button></div></form>
@@ -1006,8 +1119,8 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     <aside className={`image-sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Conversations">
       <div className="image-sidebar-head">
         <div className="image-sidebar-brand">
-          <span className="image-sidebar-brand-mark"><ImageIcon size={17}/></span>
-          <span className="image-sidebar-brand-text"><strong>Image Studio</strong><small>Local media · this app only</small></span>
+          <img src="/mark.svg" alt="" width="38" />
+          <strong>Image Studio</strong>
         </div>
         <button className="icon-button image-sidebar-close" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)}><X size={17}/></button>
       </div>
@@ -1033,16 +1146,18 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     <div className="image-main">
       <header className="image-screen-topbar">
         <button className="icon-button image-hamburger" aria-label="Open conversation list" onClick={() => setSidebarOpen(true)}><Menu size={19}/></button>
-        <button className="button button-secondary image-back" onClick={() => navigate('/')}><ArrowLeft size={15}/><span className="image-back-label">Dashboard</span></button>
+        <button className="button button-secondary image-back" aria-label="Dashboard" onClick={() => navigate('/')}><ArrowLeft size={16}/><span className="image-back-label">Dashboard</span></button>
         <div className="image-top-actions">
-          <label className="image-model-select"><span>Image model</span><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
+          <label className="image-model-select"><span>Image model</span><select aria-label="Image model" value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{!models.length && <option value="">{loadingModels ? 'Loading…' : 'No models'}</option>}{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
+          <button className="icon-button" title="Library" aria-label="Open library" onClick={() => navigate('/library')}><ImagesIcon /></button>
+          <ThemeButton />
         </div>
       </header>
       {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
       {studioLoading ? (
         <div className="image-screen-loading"><LoaderCircle size={20} className="spin"/> Loading your studio…</div>
-      ) : noModels ? (
-        <div className="image-screen-empty"><ImageIcon size={24}/><strong>No image models enabled</strong><span>Open Models, select a model, then check its Image capability.</span><button onClick={() => navigate('/models')}>Manage model capabilities <ArrowRight size={14}/></button></div>
+      ) : noModels && !messages.length ? (
+        <div className="image-screen-empty"><div className="empty-icon"><ImageIcon /></div><h2>Image Studio</h2><p>Choose a model and enable Image to generate or edit pictures.</p><button className="button button-primary" onClick={() => navigate('/models')}>Choose models <ArrowRight size={16}/></button></div>
       ) : (
         <>
           <div
@@ -1057,7 +1172,7 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
               <div className="chat-welcome">
                 <div className="chat-welcome-icon"><ImageIcon size={24}/></div>
                 <h2>What will you create?</h2>
-                <p>Tell me the image you want. Include the size or aspect ratio in your prompt (e.g. “wide cinematic 21:9” or “portrait 4:5”) — that’s what the model will generate.</p>
+                <p>Describe a scene and its aspect ratio, or attach an image to edit it.</p>
                 <div className="image-samples">{SAMPLE_PROMPTS.map((sample) => <button key={sample} className="image-sample" onClick={() => setInput(sample)}>{sample}</button>)}</div>
               </div>
             ) : (
@@ -1116,7 +1231,7 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
             </div>
             <div className="image-composer-shell">
               <button type="button" className="image-composer-attach" aria-label="Attach a personal image" title="Attach a personal image" onClick={() => fileInputRef.current?.click()} disabled={sending}><Plus size={19}/></button>
-              <textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe the image you want — include size / aspect ratio…" disabled={!model || sending || !models.length || loadingModels || studioLoading} rows={1}/>
+              <textarea aria-label="Image prompt" value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void sendMessage(); } }} placeholder="Describe your image…" disabled={!model || sending || !models.length || loadingModels || studioLoading} rows={1}/>
               {sending
                 ? <button type="button" className="button button-secondary image-composer-send" onClick={stopRequest}><X size={15}/> Stop</button>
                 : <button type="submit" className="button button-primary image-composer-send" disabled={!input.trim() || !model || !models.length || loadingModels || studioLoading}><ImageIcon size={16}/> Generate</button>}
@@ -1225,6 +1340,7 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
   }, [threads, query, kindFilter, sortOrder]);
 
   const selectedItem = items.find((item) => item.image.id === selectedImageId) ?? null;
+  const hasImages = threads?.some((thread) => thread.messages.some((message) => message.images?.length));
 
   async function deleteImage(imageId: string) {
     if (!window.confirm('Delete this image? It will disappear from this library and any conversation it came from.')) return;
@@ -1250,8 +1366,8 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
   }
 
   return <><PageHeading eyebrow="LOCAL MEDIA" title="Library"
- subtitle="Every image generated or edited through this gateway. Stored locally on this device — viewable only in this app." action={<div className="library-header-actions"><button className="button button-secondary" onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''}/> Refresh</button>{items.length > 0 && <button className="button button-secondary library-clear" onClick={() => void clearLibrary()}><Trash2 size={15}/> Clear all</button>}</div>} />
-    {!!items.length && <div className="library-toolbar">
+ subtitle="Images generated and edited in your local Image Studio." action={<div className="library-header-actions"><button className="icon-button" aria-label="Refresh library" onClick={() => void load()} disabled={loading}><RefreshCw className={loading ? 'spin' : ''}/></button><button className="button button-primary" onClick={() => navigate('/images')}><Plus size={16}/>Open studio</button></div>} />
+    {hasImages && <div className="library-toolbar">
       <div className="search-wrap library-search"><Search size={15}/><input placeholder="Search prompts…" value={query} onChange={(event) => setQuery(event.target.value)}/></div>
       <div className="library-filter" role="group" aria-label="Filter by kind">
         {(['all', 'generate', 'edit'] as const).map((kind) => <button key={kind} type="button" className={kindFilter === kind ? 'active' : ''} onClick={() => setKindFilter(kind)}>{kind === 'all' ? 'All' : kind === 'generate' ? 'Generate' : 'Edit'}</button>)}
@@ -1260,7 +1376,10 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
     </div>}
     {error && <div className="notice notice-error"><TriangleAlert size={16}/><span>{error}</span><button onClick={() => void load()}>Retry</button></div>}
     {loading && !threads && <div className="loading-card"><LoaderCircle size={18} className="spin"/> Loading your library…</div>}
-    {!loading && !items.length && !error && <div className="chat-empty library-empty"><div className="chat-welcome-icon"><ImagesIcon size={22}/></div><h2>No images yet</h2><p>Images you generate or edit in the studio will appear here — and only here.</p><button onClick={() => navigate('/images')}><Pencil size={14}/> Open Image Studio</button></div>}
+    {!loading && !items.length && !error && <div className="empty-state"><div className="empty-icon"><ImagesIcon /></div>
+      {hasImages ? <><h2>No matching images</h2><button className="text-button" onClick={() => { setQuery(''); setKindFilter('all'); }}>Clear filters</button></>
+        : <><h2>No images yet</h2><p>Open Image Studio to generate an image or edit one from your device.</p></>}
+    </div>}
     {!!items.length && <div className="library-grid">{items.map(({ image, message }) => {
       const src = imageUrlOf(image);
       return (
@@ -1283,9 +1402,10 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
         </article>
       );
     })}</div>}
+    {hasImages && <button className="text-button library-clear" onClick={() => void clearLibrary()}><Trash2 size={15}/> Clear entire library</button>}
     {selectedItem && (
-      <div className="library-lightbox-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedImageId(null); }}>
-        <div className="library-lightbox" role="dialog" aria-modal="true" aria-label="Image detail">
+      <Dialog label="Image detail" className="library-lightbox-backdrop" onClose={() => setSelectedImageId(null)}>
+        <div className="library-lightbox">
           <div className="library-lightbox-head">
             <span className={`library-kind ${selectedItem.message.kind}`}>{selectedItem.message.kind === 'edit' ? 'Edit' : 'Generate'}</span>
             <span className="library-card-date">{timeAgo(selectedItem.image.createdAt)}</span>
@@ -1304,7 +1424,7 @@ function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
             </div>
           </div>
         </div>
-      </div>
+      </Dialog>
     )}
   </>;
 }
@@ -1318,15 +1438,29 @@ function ActivityPage({ activity }: { activity: Activity[] }) {
 }
 function ActivityRow({ request }: { request: RequestActivity }) {
   const route = request.successfulAttempt?.provider ?? request.attempts.map((attempt) => attempt.provider).join(' → ');
-  return <div className="activity-row"><div className={`activity-result-icon ${request.result}`}><Check size={13} /></div><div className="activity-row-copy"><strong>{request.model}</strong><span>{route} · {request.attempts.length} route attempt{request.attempts.length === 1 ? '' : 's'}</span></div><span className="activity-time">{timeAgo(request.at)}</span><span className={`activity-outcome ${request.result}`}>{request.result === 'success' ? 'Success' : 'Failed'}</span></div>;
+  return <div className="activity-row"><div className={`activity-result-icon ${request.result}`}>{request.result === 'success' ? <Check size={14} /> : <X size={14} />}</div><div className="activity-row-copy"><strong>{request.model}</strong><span>{route} · {request.attempts.length} route attempt{request.attempts.length === 1 ? '' : 's'}</span></div><span className="activity-time">{timeAgo(request.at)}</span><span className={`activity-outcome ${request.result}`}>{request.result === 'success' ? 'Success' : 'Failed'}</span></div>;
 }
 function ActivityTableRow({ request }: { request: RequestActivity }) {
   const route = request.successfulAttempt?.provider ?? request.attempts.map((attempt) => attempt.provider).join(' → ');
   const details = request.attempts.map((attempt) => `${attempt.provider}: ${attempt.result} (${attempt.detail})`).join(' · ');
   return <details className="activity-request"><summary className="activity-table-row"><span className={`table-result ${request.result}`}><i />{request.result}</span><div className="table-provider"><strong>{route}</strong><span>{request.model}</span></div><span className="table-detail">{request.attempts.length} provider/key attempt{request.attempts.length === 1 ? '' : 's'} · {details}</span><span className="table-time">{timeAgo(request.at)}</span><span className="table-duration"><Clock3 size={13} />{request.durationMs} ms</span></summary><div className="request-attempt-list">{request.attempts.map((attempt) => <div key={attempt.id} className="request-attempt"><span className={`table-result ${attempt.result}`}><i />{attempt.result}</span><strong>{attempt.provider}</strong><span>{attempt.detail}</span><small>{attempt.durationMs} ms</small></div>)}</div></details>;
 }
-function ProviderModal({ draft, setDraft, saving, onClose, onSave, provider }: {
-  draft: Draft; setDraft: (draft: Draft) => void; saving: boolean; onClose: () => void; onSave: (event: React.FormEvent) => void; provider?: Provider;
+function ProviderModal({ draft, setDraft, saving, onClose, onSave, error }: {
+  draft: Draft; setDraft: (draft: Draft) => void; saving: boolean; onClose: () => void; onSave: (event: React.FormEvent) => void; error: string;
 }) {
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><form className="provider-modal" onSubmit={onSave}><div className="modal-header"><div><div className="eyebrow">{provider ? 'PROVIDER SETTINGS' : 'CONNECT AN UPSTREAM'}</div><h2>{provider ? 'Edit provider' : 'Add a provider'}</h2><p>Start with a name and OpenAI-compatible API base URL. Add keys and select models after connecting.</p></div><button type="button" className="icon-button" onClick={onClose}><X size={18} /></button></div><div className="modal-fields"><label className="field-label">Provider name<input required placeholder="e.g. OpenAI, My inference server" value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label><label className="field-label">API base URL <span>Include /v1 if the provider uses it.</span><input required type="url" placeholder="https://api.example.com/v1" value={draft.baseUrl} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} /></label><div className="modal-security"><LockKeyhole size={15} /><span>That’s all we need to create the provider. You’ll add API keys and choose its models on the next screen.</span></div></div><div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}{saving ? 'Saving…' : provider ? 'Save changes' : 'Add provider'}</button></div></form></div>;
+  const title = draft.id ? 'Edit provider' : 'Add provider';
+  const presets = { OpenAI: 'https://api.openai.com/v1', OpenRouter: 'https://openrouter.ai/api/v1', Groq: 'https://api.groq.com/openai/v1', DeepSeek: 'https://api.deepseek.com/v1' };
+  return <Dialog label={title} onClose={onClose} busy={saving}>
+    <form className="provider-modal" onSubmit={onSave}>
+      <div className="modal-header"><h2>{title}</h2><button type="button" className="icon-button" aria-label="Close" disabled={saving} onClick={onClose}><X /></button></div>
+      {!draft.id && <div className="preset-list">
+        <p>Pick a preset or enter your own OpenAI-compatible endpoint.</p>
+        {Object.entries(presets).map(([name, baseUrl]) => <button key={name} type="button" aria-pressed={draft.baseUrl === baseUrl} disabled={saving} onClick={() => setDraft({ name, baseUrl })}>{name}</button>)}
+      </div>}
+      <label className="field-label">Provider name<input required placeholder="e.g. My local server" disabled={saving} value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></label>
+      <label className="field-label">API base URL<input required type="url" placeholder="https://api.example.com/v1" spellCheck={false} disabled={saving} value={draft.baseUrl} onChange={(event) => setDraft({ ...draft, baseUrl: event.target.value })} /></label>
+      {error && <div role="alert" className="notice notice-error">{error}</div>}
+      <div className="modal-actions"><button type="button" className="button button-quiet" disabled={saving} onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? 'Saving…' : draft.id ? 'Save changes' : title}<ArrowRight size={16}/></button></div>
+    </form>
+  </Dialog>;
 }
