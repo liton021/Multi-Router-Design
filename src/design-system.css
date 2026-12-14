@@ -167,11 +167,11 @@ textarea { resize: vertical; }
   border-radius: 17px;
   box-shadow: var(--shadow);
 }
-.empty-state, .empty-activity, .models-empty, .report-empty, .chat-empty, .chat-welcome, .image-screen-empty, .activity-empty-large, .not-found {
+.empty-state, .empty-activity, .models-empty, .report-empty, .chat-welcome, .image-screen-empty, .activity-empty-large, .not-found {
   display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 7px; padding: clamp(42px, 9vh, 88px) var(--pad); text-align: center;
 }
-:is(.empty-state, .empty-activity, .models-empty, .report-empty, .chat-empty, .chat-welcome, .image-screen-empty, .activity-empty-large, .not-found) > :is(p,span) { max-width: 385px; color: var(--muted); text-wrap: pretty; }
-:is(.empty-state, .models-empty, .chat-empty, .image-screen-empty, .not-found) .button { margin-top: 12px; }
+:is(.empty-state, .empty-activity, .models-empty, .report-empty, .chat-welcome, .image-screen-empty, .activity-empty-large, .not-found) > :is(p,span) { max-width: 385px; color: var(--muted); text-wrap: pretty; }
+:is(.empty-state, .models-empty, .image-screen-empty, .not-found) .button { margin-top: 12px; }
 .empty-icon, .endpoint-icon, .models-intro-icon, .chat-welcome-icon, .step-icon, .provider-logo, .aside-icon, .step-number, .sdk-icon {
   display: grid; place-items: center; width: 43px; height: 43px; background: var(--tint); color: var(--accent); border-radius: 12px; flex: none; font-weight: 630;
 }
@@ -188,7 +188,7 @@ textarea { resize: vertical; }
 .toast { position: fixed; z-index: 30; bottom: calc(var(--tabs) + 17px); left: 50%; transform: translateX(-50%); max-width: calc(100% - 32px); width: max-content; background: var(--text); color: var(--panel); padding: 12px 18px; border-radius: 12px; box-shadow: 0 6px 22px #092d2624; font-weight: 510; font-size: 13px; pointer-events: none; }
 dialog { color: var(--text); background: var(--panel); border: 0; padding: 0; border-radius: 19px; box-shadow: 0 24px 80px #031c1636; width: min(465px, 100% - 28px); max-width: none; max-height: calc(100dvh - 30px); overscroll-behavior: contain; }
 dialog[open] { animation: arrive .18s ease-out; }
-dialog::backdrop, .image-sidebar-scrim, .image-drawer-scrim { background: #041e187d; backdrop-filter: blur(4px); }
+dialog::backdrop, .image-drawer-scrim { background: #041e187d; backdrop-filter: blur(4px); }
 .provider-modal { display: grid; gap: 20px; padding: var(--pad); }
 .modal-header { margin: -6px -7px -5px 0; }
 .modal-header h2 { font-size: 22px; }

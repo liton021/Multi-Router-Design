@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { StudioLayout } from './StudioLayout';
 import {
   Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, Boxes, Check, CheckCircle2,
   ChevronLeft, ChevronRight, Clock3, Code2, Copy, BookOpen, Moon, Sun,
@@ -274,6 +275,7 @@ export default function App() {
     {groups.map(({ label, pages }) => <div key={label}><h2>{label}</h2>{pages.map(navLink)}</div>)}
   </nav>;
   if (page === 'Images') return <ImagesPage navigate={navigate} />;
+  if (page === 'Chat') return <ChatPage navigate={navigate} />;
   return <div className="app-shell">
     <aside className="sidebar">
       {brand}{navigation}
@@ -306,7 +308,6 @@ export default function App() {
         {(page === 'Model detail' || page === 'API key detail') && !detailProvider && !loading && <div className="not-found panel"><div className="empty-icon"><Route size={19} /></div><h2>Provider not found</h2><p>This provider may have been removed or the link is incorrect.</p><button className="button button-secondary" onClick={() => navigate(page === 'API key detail' ? '/api-keys' : '/models')}>Back to {page === 'API key detail' ? 'API keys' : 'models'}</button></div>}
         {page === 'API access' && <ApiAccess gatewayUrl={gatewayUrl} providers={providers} onCopy={copy} copied={copied} navigate={navigate} />}
         {page === 'Reports' && <ReportsPage />}
-        {page === 'Chat' && <ChatPage navigate={navigate} />}
         {page === 'Library' && <LibraryPage navigate={navigate} />}
         {page === 'Activity' && <ActivityPage activity={activity} />}
       </div>
@@ -724,85 +725,176 @@ function ReportRecordRow({record}:{record:RequestReport}) {
 }
 type ChatModel={id:string;owned_by:string;provider?:string;upstream_id?:string;capabilities?:string[]};
 type ChatLine={id:string;role:'user'|'assistant';content:string;usage?:string};
+type ChatThread = { id: string; model: string; messages: ChatLine[]; input: string; error: string };
+const chatStarters = [
+  'Explain what you can help me with in one paragraph.',
+  'Give me three ideas for a weekend project.',
+  'Teach me how to use an API with a simple example.',
+];
+
+function newChat(model = ''): ChatThread {
+  return { id: crypto.randomUUID(), model, messages: [], input: '', error: '' };
+}
+
 function ChatPage({ navigate }: { navigate: (path: string) => void }) {
   const [models, setModels] = useState<ChatModel[]>([]);
-  const [model, setModel] = useState('');
-  const [messages, setMessages] = useState<ChatLine[]>([]);
-  const [input, setInput] = useState('');
+  const [threads, setThreads] = useState(() => [newChat()]);
+  const [activeId, setActiveId] = useState(threads[0].id);
+  const active = threads.find((thread) => thread.id === activeId)!;
+  const { messages, input, error } = active;
+  const selected = models.find((item) => item.id === active.model) ?? models[0];
+  const model = selected?.id ?? '';
   const [loadingModels, setLoadingModels] = useState(true);
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState('');
   const [modelError, setModelError] = useState('');
-  const endRef = useRef<HTMLDivElement>(null);
+  const messageList = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const requestController = useRef<AbortController | null>(null);
+
+  function updateChat(changes: Partial<ChatThread>) {
+    setThreads((current) => current.map((thread) => thread.id === activeId ? { ...thread, ...changes } : thread));
+  }
+
+  function selectChat(id: string | null) {
+    if (sending) return;
+    if (id) { setActiveId(id); return; }
+    const empty = threads.find((thread) => !thread.messages.length && !thread.input.trim());
+    const next = empty ?? newChat(model);
+    if (!empty) setThreads((current) => [next, ...current]);
+    setActiveId(next.id);
+  }
+
+  function clearChat() {
+    if (sending) return;
+    const otherThreads = threads.filter((thread) => thread.id !== activeId);
+    if (!otherThreads.length) otherThreads.push(newChat(model));
+    setThreads(otherThreads);
+    setActiveId(otherThreads[0].id);
+  }
+
   const loadModels = useCallback(async () => {
     setLoadingModels(true); setModelError('');
     try {
       const result = await api<{ data: ChatModel[] }>('/v1/models');
-      const available = result.data.filter((item) => item.capabilities?.includes('chat'));
-      setModels(available);
-      setModel((current) => available.some((item) => item.id === current) ? current : available[0]?.id ?? '');
+      setModels(result.data.filter((item) => item.capabilities?.includes('chat')));
     } catch (cause) { setModelError(cause instanceof Error ? cause.message : 'Could not load gateway models.'); }
     finally { setLoadingModels(false); }
   }, []);
   useEffect(() => { void loadModels(); return () => requestController.current?.abort(); }, [loadModels]);
   useEffect(() => {
-    const list = endRef.current?.parentElement;
+    const list = messageList.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [messages, sending]);
+  }, [messages, sending, error]);
 
   async function sendMessage(event?: React.FormEvent) {
     event?.preventDefault();
     const prompt = input.trim();
-    if (!prompt || !model || sending) return;
+    if (!prompt || !model || sending || loadingModels) return;
     const userLine: ChatLine = { id: crypto.randomUUID(), role: 'user', content: prompt };
     const history = [...messages, userLine];
     const controller = new AbortController();
     requestController.current = controller;
-    setMessages(history); setInput(''); setError(''); setSending(true);
+    updateChat({ messages: history, model, input: '', error: '' });
+    setSending(true);
     try {
       const response = await gatewayFetch('/v1/chat/completions', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
         body: JSON.stringify({ model, messages: history.map(({ role, content }) => ({ role, content })), stream: false }),
       });
       const payload = await response.json().catch(() => ({}));
+      controller.signal.throwIfAborted();
       if (!response.ok) throw new Error(payload.error?.message || payload.error || `Request failed (${response.status})`);
       const raw = payload.choices?.[0]?.message?.content;
       const content = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map((part: any) => part.text ?? '').join('')
         : payload.choices?.[0]?.message?.tool_calls ? JSON.stringify(payload.choices[0].message.tool_calls, null, 2) : 'The provider returned an empty assistant message.';
       const usage = payload.usage ? `${formatTokens(payload.usage.prompt_tokens ?? payload.usage.input_tokens)} input · ${formatTokens(payload.usage.completion_tokens ?? payload.usage.output_tokens)} output tokens` : undefined;
-      setMessages((current) => [...current, { id: crypto.randomUUID(), role: 'assistant', content, usage }]);
+      updateChat({ messages: [...history, { id: crypto.randomUUID(), role: 'assistant', content, usage }] });
     } catch (cause) {
-      setError(controller.signal.aborted ? 'Request cancelled.' : cause instanceof Error ? cause.message : 'Request failed. Check the model/provider connection.');
+      updateChat({
+        messages, input: prompt,
+        error: controller.signal.aborted ? 'Request cancelled.' : cause instanceof Error ? cause.message : 'Request failed. Check the model/provider connection.',
+      });
     } finally {
       if (requestController.current === controller) requestController.current = null;
       setSending(false);
     }
   }
-  function clearChat() { if (sending) return; setMessages([]); setError(''); }
-  const selected = models.find((item) => item.id === model);
-  return <><PageHeading eyebrow="LOCAL AI PLAYGROUND" title="Chat" subtitle="Test any exposed model through your local OpenAI-compatible gateway." action={sending
-    ? <button className="button button-secondary" onClick={() => requestController.current?.abort()}><X size={15}/> Stop response</button>
-    : <button className="button button-secondary" onClick={clearChat} disabled={!messages.length}><Trash2 size={15}/> Clear chat</button>} />
-    <section className="panel chat-playground">
-      <div className="chat-toolbar">
-        <label><span>Model</span>
-          <select value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>
+  const conversations = threads.filter((thread) => thread.messages.length || thread.input.trim()).map((thread) => ({
+    id: thread.id,
+    title: thread.messages[0]?.content ?? thread.input,
+    detail: thread.messages.length ? `${thread.messages.length} messages · ${thread.model}` : 'Draft',
+  }));
+  const noModels = !loadingModels && !modelError && !models.length;
+  return <StudioLayout title="Chat Studio" conversations={conversations} sending={sending}
+    currentId={messages.length || input.trim() ? activeId : null} emptyHint="Start a conversation to see it here."
+    onSelect={selectChat} onClear={clearChat} onDashboard={() => navigate('/')}
+    links={<>
+      <button className="image-sidebar-link" onClick={() => navigate('/models')}><Boxes size={15} /> Models</button>
+      <button className="image-sidebar-link" onClick={() => navigate('/images')}><ImageIcon size={15} /> Image Studio</button>
+    </>}
+    toolbar={<>
+      <label className="image-model-select"><span>Chat model</span>
+          <select aria-label="Chat model" value={model} onChange={(event) => updateChat({ model: event.target.value })} disabled={sending || loadingModels || !models.length}>
             {!models.length && <option value="">{loadingModels ? 'Loading…' : 'No models'}</option>}
             {models.map((item) => <option key={item.id} value={item.id}>{item.id}</option>)}
           </select>
-        </label>
-        <button className="icon-button" aria-label="Refresh model list" onClick={() => void loadModels()} disabled={loadingModels}><RefreshCw size={16} className={loadingModels ? 'spin' : ''}/></button>
-        {selected && <span className="chat-model-hint">{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}
+      </label>
+      <button className="icon-button" aria-label="Refresh model list" title="Refresh model list" onClick={() => void loadModels()} disabled={sending || loadingModels}><RefreshCw className={loadingModels ? 'spin' : ''}/></button>
+      <ThemeButton />
+    </>}
+  >
+    {modelError && <div role="alert" className="chat-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
+    <div className="image-thread chat-messages" ref={messageList}>
+      <div className="image-thread-inner" role="log" aria-label="Chat messages">
+        {!messages.length && (
+          <div className="chat-welcome">
+            <div className="chat-welcome-icon"><MessageSquareText size={24}/></div>
+            {loadingModels ? <p role="status">Loading chat models…</p> : !models.length ? <>
+              <h2>Chat Studio</h2>
+              <p>{modelError ? 'Could not load your chat models.' : 'Select a model and enable Chat to start a conversation.'}</p>
+              <button className="button button-primary" onClick={() => navigate('/models')}>Choose models <ArrowRight size={16}/></button>
+            </> : <>
+              <h2>What’s on your mind?</h2>
+              <p>Write a message or use a starter below.</p>
+              <div className="image-samples">
+                {chatStarters.map((starter) => <button className="image-sample" key={starter}
+                  onClick={() => { updateChat({ input: starter, error: '' }); inputRef.current?.focus(); }}>{starter}</button>)}
+              </div>
+            </>}
+          </div>
+        )}
+        {messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}>
+          <span className="chat-message-role">{message.role === 'user' ? 'You' : 'Assistant'}</span>
+          <div className="chat-message-content">{message.content}</div>
+          {message.usage && <small>{message.usage}</small>}
+        </article>)}
+        {sending && <div role="status" className="chat-typing"><i/><i/><i/> Waiting for a response…</div>}
+        {error && <div role="alert" className="chat-error"><TriangleAlert size={16}/><span>{error}</span></div>}
+        {noModels && !!messages.length && <button className="text-button" onClick={() => navigate('/models')}>Choose a chat model <ArrowRight size={15}/></button>}
       </div>
-      {modelError && <div className="chat-error"><TriangleAlert size={15}/>{modelError}<button onClick={() => void loadModels()}>Retry</button></div>}
-      {!loadingModels && !models.length && !modelError && <div className="chat-empty"><div className="empty-icon"><MessageSquareText /></div><h2>No chat models enabled</h2><p>Select a model and turn on Chat to start a conversation.</p><button className="button button-primary" onClick={() => navigate('/models')}>Choose models <ArrowRight size={16} /></button></div>}
-      <div className="chat-messages">{messages.length === 0 && !loadingModels && models.length > 0 && <div className="chat-welcome"><div className="chat-welcome-icon"><MessageSquareText size={22}/></div><h2>Try a model</h2><p>Choose a model above, send a prompt, and inspect its response. Chats are kept in this page only and are not written to reports.</p><button onClick={() => setInput('Explain what you can help me with in one paragraph.')}>Use a sample prompt <ArrowRight size={14}/></button></div>}{messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}><span className="chat-message-role">{message.role === 'user' ? 'You' : 'Assistant'}</span><div className="chat-message-content">{message.content}</div>{message.usage && <small>{message.usage}</small>}</article>)}{sending && <article className="chat-message assistant"><span className="chat-message-role">Assistant</span><div className="chat-typing"><i/><i/><i/> Trying providers · stop any time…</div></article>}<div ref={endRef}/></div>
-      {error && <div className="chat-error"><TriangleAlert size={15}/><span>{error}</span></div>}
-      <form className="chat-composer" onSubmit={(event) => void sendMessage(event)}><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendMessage(); } }} placeholder={models.length ? 'Message your model…' : 'Select a model to start'} disabled={!model || sending} rows={2}/><div><span>Enter to send · Shift+Enter for new line</span><button className="button button-primary" disabled={!input.trim() || !model || sending}>{sending ? <LoaderCircle size={16} className="spin"/> : <Send size={16}/>}Send</button></div></form>
-      <div className="chat-privacy"><LockKeyhole size={13}/><span>Prompts go to the selected upstream provider. They are not stored in local reports or activity logs.</span></div>
-    </section>
-  </>;
+    </div>
+    <form className="image-composer chat-composer" onSubmit={sendMessage}>
+      {selected && <span className="chat-model-hint"><Route size={14} />{selected.provider ? `Pinned to ${selected.provider}` : selected.owned_by === 'multi-router' ? 'Provider failover pool' : `Provider · ${selected.owned_by}`}</span>}
+      <div className="image-composer-shell">
+        <textarea aria-label="Chat message" ref={inputRef} value={input} onChange={(event) => updateChat({ input: event.target.value, error: '' })}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault(); void sendMessage();
+            }
+          }} placeholder={model ? 'Message your model…' : 'Select a model to start'} disabled={!model || sending} rows={1} />
+        {sending ? (
+          <button key="stop" className="button button-secondary" type="button" aria-label="Stop response"
+            onClick={() => requestController.current?.abort()}><X size={16}/> Stop</button>
+        ) : (
+          <button key="send" className="button button-primary" type="submit" disabled={!input.trim() || !model || loadingModels}>
+            <Send size={16}/> Send
+          </button>
+        )}
+      </div>
+      <p className="image-composer-hint">Enter to send · Shift+Enter for a new line</p>
+      <div className="image-privacy"><LockKeyhole size={13}/><span>Messages go to the selected provider. Chats clear when you leave or reload this page.</span></div>
+    </form>
+  </StudioLayout>;
 }
 
 type StudioImageRecord = { id: string; mime: string; b64_json?: string; url?: string; revised_prompt?: string; createdAt: string };
@@ -886,7 +978,6 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const [drawerPrompt, setDrawerPrompt] = useState('');
   const [dropActive, setDropActive] = useState(false);
   const [activeAssistantId, setActiveAssistantId] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [imageCount, setImageCount] = useState(1);
   const [copiedAction, setCopiedAction] = useState<string | null>(null);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
@@ -954,13 +1045,6 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [previewIndex, previewImages.length]);
-
-  useEffect(() => {
-    if (!sidebarOpen) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setSidebarOpen(false); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [sidebarOpen]);
 
   const attachFile = useCallback(async (file: File | null | undefined) => {
     if (!file) return;
@@ -1114,44 +1198,22 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
   const preview = previewIndex === null ? null : previewImages[Math.min(previewIndex, previewImages.length - 1)] ?? null;
   const previewSrc = preview ? imageUrlOf(preview.image) : '';
 
-  return <section className="image-screen">
-    <aside className={`image-sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Conversations">
-      <div className="image-sidebar-head">
-        <div className="image-sidebar-brand">
-          <img src="/mark.svg" alt="" width="38" />
-          <strong>Image Studio</strong>
-        </div>
-        <button className="icon-button image-sidebar-close" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)}><X size={17}/></button>
-      </div>
-      <button className="image-sidebar-new" disabled={sending} onClick={() => { setActiveThreadId(null); setPreviewIndex(null); setSidebarOpen(false); }}><Plus size={15}/> New conversation</button>
-      <div className="image-sidebar-label">Conversations</div>
-      <div className="image-sidebar-list">
-        {sortedThreads.length === 0 && <p className="image-sidebar-empty">No conversations yet — ask for an image to start one.</p>}
-        {sortedThreads.map((thread) => (
-          <button key={thread.id} type="button" disabled={sending} className={`image-sidebar-item ${thread.id === activeThreadId ? 'active' : ''}`} onClick={() => { setActiveThreadId(thread.id); setPreviewIndex(null); setSidebarOpen(false); }}>
-            <span className="image-sidebar-item-title">{threadTitle(thread)}</span>
-            <span className="image-sidebar-item-meta">{thread.messages.length} message{thread.messages.length === 1 ? '' : 's'} · {timeAgo(thread.createdAt)}</span>
-          </button>
-        ))}
-      </div>
-      <div className="image-sidebar-foot">
-        <button className="image-sidebar-link" onClick={() => navigate('/library')}><ImagesIcon size={14}/> Library</button>
-        <button className="image-sidebar-link" onClick={() => navigate('/')}><LayoutDashboard size={14}/> Dashboard</button>
-        <button className="image-sidebar-link image-sidebar-clear" disabled={!activeThreadId || sending} onClick={() => { void clearConversation(); setPreviewIndex(null); }}><Trash2 size={14}/> Clear current</button>
-      </div>
-    </aside>
-    {sidebarOpen && <button className="image-sidebar-scrim" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)}/>}
-
-    <div className="image-main">
-      <header className="image-screen-topbar">
-        <button className="icon-button image-hamburger" aria-label="Open conversation list" onClick={() => setSidebarOpen(true)}><Menu size={19}/></button>
-        <button className="button button-secondary image-back" aria-label="Dashboard" onClick={() => navigate('/')}><ArrowLeft size={16}/><span className="image-back-label">Dashboard</span></button>
-        <div className="image-top-actions">
+  return <StudioLayout title="Image Studio" currentId={activeThreadId} sending={sending}
+    conversations={sortedThreads.map((thread) => ({
+      id: thread.id, title: threadTitle(thread),
+      detail: `${thread.messages.length} message${thread.messages.length === 1 ? '' : 's'} · ${timeAgo(thread.createdAt)}`,
+    }))}
+    emptyHint="No conversations yet — ask for an image to start one."
+    onSelect={(id) => { setActiveThreadId(id); setPreviewIndex(null); }}
+    onClear={() => { void clearConversation(); setPreviewIndex(null); }}
+    onDashboard={() => navigate('/')}
+    links={<button className="image-sidebar-link" onClick={() => navigate('/library')}><ImagesIcon size={15}/> Library</button>}
+    toolbar={<>
           <label className="image-model-select"><span>Image model</span><select aria-label="Image model" value={model} onChange={(event) => setModel(event.target.value)} disabled={loadingModels || !models.length}>{!models.length && <option value="">{loadingModels ? 'Loading…' : 'No models'}</option>}{models.map((item) => <option key={item.id} value={item.id}>{item.id}{item.provider ? ` · ${item.provider}` : ' · failover pool'}</option>)}</select></label>
           <button className="icon-button" title="Library" aria-label="Open library" onClick={() => navigate('/library')}><ImagesIcon /></button>
           <ThemeButton />
-        </div>
-      </header>
+    </>}
+  >
       {modelError && <div className="chat-error image-screen-error"><TriangleAlert size={15}/><span>{modelError}</span><button onClick={() => void loadModels()}>Retry</button></div>}
       {studioLoading ? (
         <div className="image-screen-loading"><LoaderCircle size={20} className="spin"/> Loading your studio…</div>
@@ -1241,8 +1303,6 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
           </form>
         </>
       )}
-    </div>
-
     {dropActive && <div className="image-drop-overlay"><ImageIcon size={24}/><span>Drop to attach and edit this image</span></div>}
 
     {preview && previewSrc !== '' && (
@@ -1306,7 +1366,7 @@ function ImagesPage({ navigate }: { navigate: (path: string) => void }) {
         </aside>
       </>
     )}
-  </section>;
+  </StudioLayout>;
 }
 
 function LibraryPage({ navigate }: { navigate: (path: string) => void }) {
