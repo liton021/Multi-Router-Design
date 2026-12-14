@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity as ActivityIcon, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, Boxes, Check, CheckCircle2,
-  ChevronLeft, ChevronRight, Clock3, Code2, Copy, Ellipsis, BookOpen, Moon, Sun,
+  ChevronLeft, ChevronRight, Clock3, Code2, Copy, BookOpen, Moon, Sun,
   Gauge, Image as ImageIcon, Images as ImagesIcon, KeyRound, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, Radio,
   MessageSquareText, RefreshCw, Route, Search, Send, Settings2, ShieldCheck, Sparkles, Terminal, ArrowUpDown, Link2, Maximize2,
   Pencil, Trash2, TriangleAlert, X, Zap, ArrowUpRight,
@@ -43,7 +43,7 @@ const groups: { label: string; pages: Section[] }[] = [
   { label: 'Playground', pages: ['Chat', 'Images', 'Library'] },
   { label: 'Monitor', pages: ['Reports', 'Activity'] },
 ];
-const mobilePages: Section[] = ['Overview', 'Providers', 'Reports', 'Activity'];
+const mobilePages: Section[] = ['Overview', 'Providers', 'Reports', 'Activity', 'Models'];
 const emptyDraft: Draft = { name: '', baseUrl: '' };
 const MODEL_ROW_HEIGHT_DESKTOP = 62;
 const MODEL_ROW_HEIGHT_MOBILE = 100;
@@ -281,7 +281,6 @@ export default function App() {
     </aside>
     <nav className="mobile-tabs" aria-label="Quick navigation">
       {mobilePages.map(navLink)}
-      <button className="nav-link" aria-expanded={mobileNav} aria-current={!mobilePages.includes(section) ? 'page' : undefined} onClick={() => setMobileNav(true)}><Ellipsis size={19} />More</button>
     </nav>
     {mobileNav && <Dialog label="Navigation" className="mobile-drawer" onClose={() => setMobileNav(false)}>
       <div><div className="drawer-head">{connection}<button className="icon-button" aria-label="Close menu" onClick={() => setMobileNav(false)}><X /></button></div>{navigation}</div>
@@ -293,7 +292,7 @@ export default function App() {
           <button className="icon-button" aria-label="Refresh gateway" title="Refresh gateway" disabled={refreshing}
             onClick={async () => { setRefreshing(true); await refresh(); setRefreshing(false); }}><RefreshCw className={refreshing ? 'spin' : ''} /></button>
           <ThemeButton />
-          <button className="icon-button mobile-menu" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu /></button>
+          <button className="icon-button mobile-menu" aria-label="Open menu" aria-expanded={mobileNav} onClick={() => setMobileNav(true)}><Menu /></button>
         </div>
       </header>
       <div className="content-wrap" key={page}>
